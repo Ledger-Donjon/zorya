@@ -800,7 +800,16 @@ impl<'ctx> CpuState<'ctx> {
                 if let ConcreteVar::LargeInt(ref mut large_concrete) = reg.concrete {
                     let mut remaining_bits = write_bits;
                     let mut current_bit_offset = bit_offset;
-                    let mut value = new_value.concrete.to_u64();
+                    let src_chunks: &[u64] = match &new_value.concrete {
+                        ConcreteVar::LargeInt(v) => v.as_slice(),
+                        _ => &[],
+                    };
+                    let single_val = if src_chunks.is_empty() {
+                        new_value.concrete.to_u64()
+                    } else {
+                        0
+                    };
+                    let mut src_bit_pos: u64 = 0;
                     while remaining_bits > 0 {
                         let idx = (current_bit_offset / 64) as usize; // Index in the Vec<u64>
                         let inner_bit_offset = (current_bit_offset % 64) as u32; // Offset within the specific u64 element
@@ -818,20 +827,37 @@ impl<'ctx> CpuState<'ctx> {
                             std::cmp::min(64 - inner_bit_offset as u64, remaining_bits);
                         let mask = Self::safe_left_mask(bits_in_chunk) << inner_bit_offset;
 
+                        // Extract `bits_in_chunk` starting at `src_bit_pos` from `new_value.concrete`.
+                        let src_word = if src_chunks.is_empty() {
+                            if src_bit_pos < 64 {
+                                single_val >> src_bit_pos
+                            } else {
+                                0
+                            }
+                        } else {
+                            let s_idx = (src_bit_pos / 64) as usize;
+                            let s_off = (src_bit_pos % 64) as u32;
+                            let lo = src_chunks.get(s_idx).copied().unwrap_or(0) >> s_off;
+                            let hi = if s_off > 0 {
+                                src_chunks
+                                    .get(s_idx + 1)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .wrapping_shl(64 - s_off)
+                            } else {
+                                0
+                            };
+                            lo | hi
+                        };
+
                         let value_part =
-                            (value & Self::safe_left_mask(bits_in_chunk)) << inner_bit_offset;
+                            (src_word & Self::safe_left_mask(bits_in_chunk)) << inner_bit_offset;
 
                         large_concrete[idx] = (large_concrete[idx] & !mask) | value_part;
 
                         remaining_bits -= bits_in_chunk;
                         current_bit_offset += bits_in_chunk;
-
-                        // Adjust value shift
-                        if bits_in_chunk < 64 {
-                            value >>= bits_in_chunk;
-                        } else {
-                            value = 0;
-                        }
+                        src_bit_pos += bits_in_chunk;
                     }
                 } else {
                     // Ensure that small registers remain as Int
