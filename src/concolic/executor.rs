@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use core::panic;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -2315,31 +2314,17 @@ impl<'ctx> ConcolicExecutor<'ctx> {
         }
 
         match instruction.opcode {
-            Opcode::Blank => panic!("Opcode Blank is not implemented yet"),
             Opcode::Branch => self.handle_branch(instruction), // unconditional jump to a specified address
             Opcode::BranchInd => self.handle_branchind(instruction),
-            Opcode::Build => panic!("Opcode Build is not implemented yet"),
             Opcode::Call => self.handle_call(instruction), // function call, semantically similar to a branch but represents execution flow transferring to a subroutine
             Opcode::CallInd => self.handle_callind(instruction), // indirect call to a dynamically determined address
-            Opcode::Ceil => panic!("Opcode Ceil is not implemented yet"),
             Opcode::CBranch => self.handle_cbranch(instruction, next_addr_in_map), // adds a condition to the jump
             Opcode::Copy => self.handle_copy(instruction),
-            Opcode::CPoolRef => panic!("Opcode CPoolRef is not implemented yet"), // returns runtime-dependent values from the constant pool
-            Opcode::CrossBuild => panic!("Opcode CrossBuild is not implemented yet"),
-            Opcode::DelaySlot => panic!("Opcode DelaySlot is not implemented yet"),
-            Opcode::Label => panic!("Opcode Label is not implemented yet"),
             Opcode::Load => self.handle_load(instruction, instructions_map),
-            Opcode::LZCount => panic!("Opcode LZCount is not implemented yet"), //self.handle_lzcount(instruction),
-            Opcode::New => panic!("Opcode New is not implemented yet"), // allocates memory for an object and returns a pointer to that memory
-            Opcode::Piece => panic!("Opcode Piece is not implemented yet"), // concatenation operation that combines two inputs
             Opcode::PopCount => self.handle_popcount(instruction),
             Opcode::Return => self.handle_return(instruction), // indicates a return from a subroutine
-            Opcode::Round => panic!("Opcode Round is not implemented yet"),
-            Opcode::SegmentOp => panic!("Opcode SegmentOp is not implemented yet"),
             Opcode::Store => self.handle_store(instruction),
             Opcode::SubPiece => self.handle_subpiece(instruction),
-            Opcode::Trunc => executor_float::handle_trunc(self, instruction),
-            Opcode::Unused1 => panic!("Opcode Unused1 is not implemented yet"),
 
             // Check executor_bool.rs for functions' implementations
             Opcode::BoolAnd => executor_bool::handle_bool_and(self, instruction),
@@ -2351,20 +2336,23 @@ impl<'ctx> ConcolicExecutor<'ctx> {
             Opcode::CallOther => executor_callother::handle_callother(self, instruction),
 
             // Check executor_float.rs for functions' implementations
-            Opcode::Float2Float => panic!("Opcode is not implemented yet"), //executor_float::handle_float2float(self, instruction),
-            Opcode::FloatAbs => panic!("Opcode is not implemented yet"), //executor_float::handle_float_abs(self, instruction),
-            Opcode::FloatAdd => panic!("Opcode is not implemented yet"), //executor_float::handle_float_add(self, instruction),
-            Opcode::FloatDiv => panic!("Opcode is not implemented yet"), //executor_float::handle_float_div(self, instruction),
-            Opcode::FloatEqual => executor_float::handle_float_equal(self, instruction),
-            Opcode::FloatLess => executor_float::handle_float_less(self, instruction),
-            Opcode::FloatLessEqual => panic!("Opcode is not implemented yet"), //executor_float::handle_float_lessequal(self, instruction),
-            Opcode::FloatMult => executor_float::handle_float_mult(self, instruction),
-            Opcode::FloatNaN => executor_float::handle_float_nan(self, instruction),
-            Opcode::FloatNeg => panic!("Opcode is not implemented yet"), //executor_float::handle_float_neg(self, instruction),
-            Opcode::FloatNotEqual => panic!("Opcode is not implemented yet"), //executor_float::handle_float_notequal(self, instruction),
-            Opcode::FloatSqrt => panic!("Opcode is not implemented yet"), //executor_float::handle_float_sqrt(self, instruction),
-            Opcode::FloatSub => panic!("Opcode is not implemented yet"), //executor_float::handle_float_sub(self, instruction),
-            Opcode::FloatFloor => panic!("Opcode is not implemented yet"), //executor_float::handle_float_floor(self, instruction),
+            Opcode::Ceil
+            | Opcode::Round
+            | Opcode::Trunc
+            | Opcode::Float2Float
+            | Opcode::FloatAbs
+            | Opcode::FloatAdd
+            | Opcode::FloatDiv
+            | Opcode::FloatEqual
+            | Opcode::FloatLess
+            | Opcode::FloatLessEqual
+            | Opcode::FloatMult
+            | Opcode::FloatNaN
+            | Opcode::FloatNeg
+            | Opcode::FloatNotEqual
+            | Opcode::FloatSqrt
+            | Opcode::FloatSub
+            | Opcode::FloatFloor => executor_float::execute_float_opcode(self, instruction),
 
             // Check executor_int.rs for functions' implementations
             Opcode::Int2Comp => executor_int::handle_int_2comp(self, instruction),
@@ -2394,6 +2382,8 @@ impl<'ctx> ConcolicExecutor<'ctx> {
             Opcode::IntSub => executor_int::handle_int_sub(self, instruction),
             Opcode::IntXor => executor_int::handle_int_xor(self, instruction),
             Opcode::IntZExt => executor_int::handle_int_zext(self, instruction),
+
+            unimplemented => Err(format!("Opcode {:?} is not implemented yet", unimplemented)),
         }?;
         Ok(())
     }
