@@ -9,10 +9,9 @@ use crate::{concolic::ConcreteVar, executor::ConcolicExecutor, state::memory_x86
 use parser::parser::{Inst, Opcode, Var, Varnode};
 use std::{
     io::Write,
-    process,
     time::{SystemTime, UNIX_EPOCH},
 };
-use z3::ast::BV;
+use z3::ast::{Ast, Bool, BV};
 
 use super::{executor_callother_syscalls, ConcolicEnum, ConcolicVar, SymbolicVar};
 
@@ -61,6 +60,10 @@ fn get_callother_operation_name(operation_index: u32) -> String {
         0x9a => "PSHUFHW".to_string(),
         0x9b => "PSHUFLW".to_string(),
         0x9c => "PSHUFW (Packed Shuffle Word)".to_string(),
+        0xd8 => "PCMPESTRI".to_string(),
+        0xd9 => "PCMPESTRM".to_string(),
+        0xda => "PCMPISTRI".to_string(),
+        0xdb => "PCMPISTRM".to_string(),
         0xdc => "AESENC".to_string(),
         0xde => "AESIMC (AES Inverse Mix Columns)".to_string(),
         0x13a => "VMOVDQU (AVX)".to_string(),
@@ -134,6 +137,10 @@ pub fn handle_callother(executor: &mut ConcolicExecutor, instruction: Inst) -> R
         0x9a => handle_pshufhw(executor, instruction),
         0x9b => handle_pshuflw(executor, instruction),
         0x9c => handle_pshufw(executor, instruction),
+        0xd8 => handle_pcmpstr(executor, instruction, true, false),
+        0xd9 => handle_pcmpstr(executor, instruction, true, true),
+        0xda => handle_pcmpstr(executor, instruction, false, false),
+        0xdb => handle_pcmpstr(executor, instruction, false, true),
         0xdc => handle_aesenc(executor, instruction),
         0xde => handle_aesimc(executor, instruction),
         0x13a => handle_vmovdqu_avx(executor, instruction),
@@ -146,25 +153,18 @@ pub fn handle_callother(executor: &mut ConcolicExecutor, instruction: Inst) -> R
         0x209 => handle_vpcmpeqb_avx2(executor, instruction),
         0x25d => handle_vpbroadcastb_avx2(executor, instruction),
         _ => {
-            // if the callother number is not handled, stop the execution
             let error_msg = format!(
-                "FATAL ERROR: Unhandled CALLOTHER operation: index={} (0x{:x})\n\
-                 This means the binary uses an instruction not yet implemented in Zorya.\n\
-                 Check src/concolic/specfiles/callother-database.txt to identify the operation.\n\
-                 Current instruction: {:?}",
+                "Unhandled CALLOTHER operation: index={} (0x{:x}) ({:?})",
                 operation_index, operation_index, instruction
             );
 
-            eprintln!("\n{}\n", "=".repeat(80));
-            eprintln!("{}", error_msg);
-            eprintln!("{}\n", "=".repeat(80));
-
             log!(
                 executor.trace_logger,
-                "Unhandled CALLOTHER number: {}",
+                "Unhandled CALLOTHER number: {} (0x{:x})",
+                operation_index,
                 operation_index
             );
-            process::exit(1);
+            Err(error_msg)
         }
     }
 }
@@ -1336,6 +1336,604 @@ pub fn handle_pshuflw(executor: &mut ConcolicExecutor, instruction: Inst) -> Res
     write_xmm_result(executor, &instruction, out_c, out_symbolic)
 }
 
+// ---------------------------------------------------------------------------
+// SSE4.2 Packed String Comparison: PCMPESTRI / PCMPESTRM / PCMPISTRI / PCMPISTRM
+// (generator CALLOTHER 0xd8..=0xdb)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PcmpStrConcrete {
+    int_res2: u16,
+    cf: bool,
+    zf: bool,
+    sf: bool,
+    of: bool,
+    index: u32,
+    mask: u128,
+}
+
+#[inline]
+fn pcmpstr_lane(v: u128, idx: usize, is_word: bool) -> u16 {
+    if is_word {
+        ((v >> (16 * idx)) & 0xFFFF) as u16
+    } else {
+        ((v >> (8 * idx)) & 0xFF) as u16
+    }
+}
+
+#[inline]
+fn pcmpstr_in_range(val: u16, lo: u16, hi: u16, is_signed: bool, is_word: bool) -> bool {
+    match (is_signed, is_word) {
+        (false, false) => (val as u8) >= (lo as u8) && (val as u8) <= (hi as u8),
+        (false, true) => val >= lo && val <= hi,
+        (true, false) => (val as i8) >= (lo as i8) && (val as i8) <= (hi as i8),
+        (true, true) => (val as i16) >= (lo as i16) && (val as i16) <= (hi as i16),
+    }
+}
+
+/// Pure Intel SDM Volume 2B SSE4.2 `PCMP{E,I}STR{I,M}` concrete evaluation.
+///
+/// `explicit_lens`: `Some((eax, edx))` for `PCMPESTRI`/`PCMPESTRM`, or `None`
+/// for `PCMPISTRI`/`PCMPISTRM` (NUL-terminated implicit lengths).
+fn pcmpstr_concrete(
+    a: u128,
+    b: u128,
+    imm8: u8,
+    explicit_lens: Option<(i32, i32)>,
+) -> PcmpStrConcrete {
+    let is_word = (imm8 & 0x01) != 0;
+    let is_signed = (imm8 & 0x02) != 0;
+    let agg = (imm8 >> 2) & 0x03;
+    let polarity = (imm8 >> 4) & 0x03;
+    let out_sel = (imm8 >> 6) & 0x01;
+    let upper_bound: usize = if is_word { 8 } else { 16 };
+
+    let (len_a, len_b) = match explicit_lens {
+        Some((eax, edx)) => (
+            (eax.unsigned_abs() as usize).min(upper_bound),
+            (edx.unsigned_abs() as usize).min(upper_bound),
+        ),
+        None => {
+            let la = (0..upper_bound)
+                .position(|i| pcmpstr_lane(a, i, is_word) == 0)
+                .unwrap_or(upper_bound);
+            let lb = (0..upper_bound)
+                .position(|j| pcmpstr_lane(b, j, is_word) == 0)
+                .unwrap_or(upper_bound);
+            (la, lb)
+        }
+    };
+
+    let mut int_res1: u16 = 0;
+    match agg {
+        // 00: Equal any
+        0 => {
+            for j in 0..len_b {
+                let bj = pcmpstr_lane(b, j, is_word);
+                if (0..len_a).any(|i| pcmpstr_lane(a, i, is_word) == bj) {
+                    int_res1 |= 1u16 << j;
+                }
+            }
+        }
+        // 01: Ranges (pairs of bounds in `a`)
+        1 => {
+            let pair_limit = len_a & !1;
+            for j in 0..len_b {
+                let bj = pcmpstr_lane(b, j, is_word);
+                let mut hit = false;
+                let mut i = 0;
+                while i < pair_limit {
+                    let lo = pcmpstr_lane(a, i, is_word);
+                    let hi = pcmpstr_lane(a, i + 1, is_word);
+                    if pcmpstr_in_range(bj, lo, hi, is_signed, is_word) {
+                        hit = true;
+                        break;
+                    }
+                    i += 2;
+                }
+                if hit {
+                    int_res1 |= 1u16 << j;
+                }
+            }
+        }
+        // 10: Equal each
+        2 => {
+            for j in 0..upper_bound {
+                let matched = if j < len_a && j < len_b {
+                    pcmpstr_lane(a, j, is_word) == pcmpstr_lane(b, j, is_word)
+                } else {
+                    j >= len_a && j >= len_b
+                };
+                if matched {
+                    int_res1 |= 1u16 << j;
+                }
+            }
+        }
+        // 11: Equal ordered (substring search, e.g. imm8 = 0x0c)
+        _ => {
+            for j in 0..upper_bound {
+                let mut matched = true;
+                for k in 0..(upper_bound - j) {
+                    if k >= len_a {
+                        break;
+                    }
+                    if j + k >= len_b
+                        || pcmpstr_lane(a, k, is_word) != pcmpstr_lane(b, j + k, is_word)
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    int_res1 |= 1u16 << j;
+                }
+            }
+        }
+    }
+
+    let full_mask: u16 = if is_word { 0x00FF } else { 0xFFFF };
+    let int_res2 = match polarity {
+        1 => (!int_res1) & full_mask,
+        3 => {
+            let valid_b_mask: u16 = if len_b >= 16 {
+                0xFFFF
+            } else {
+                ((1u32 << len_b) - 1) as u16
+            };
+            (int_res1 ^ valid_b_mask) & full_mask
+        }
+        _ => int_res1 & full_mask,
+    };
+
+    let index = if int_res2 == 0 {
+        upper_bound as u32
+    } else if out_sel == 0 {
+        int_res2.trailing_zeros()
+    } else {
+        15 - int_res2.leading_zeros()
+    };
+
+    let mask = if out_sel == 0 {
+        int_res2 as u128
+    } else {
+        let mut m = 0u128;
+        let lane_bits = if is_word { 16 } else { 8 };
+        let lane_ones: u128 = if is_word { 0xFFFF } else { 0xFF };
+        for j in 0..upper_bound {
+            if (int_res2 >> j) & 1 != 0 {
+                m |= lane_ones << (lane_bits * j);
+            }
+        }
+        m
+    };
+
+    PcmpStrConcrete {
+        int_res2,
+        cf: int_res2 != 0,
+        zf: len_b < upper_bound,
+        sf: len_a < upper_bound,
+        of: (int_res2 & 1) != 0,
+        index,
+        mask,
+    }
+}
+
+fn is_concolic_concrete(cv: &ConcolicEnum<'_>) -> bool {
+    let check_sym = |s: &SymbolicVar<'_>| match s {
+        SymbolicVar::Int(bv) => bv.as_u64().is_some(),
+        SymbolicVar::LargeInt(chunks) => chunks.iter().all(|c| c.as_u64().is_some()),
+        SymbolicVar::Bool(b) => b.as_bool().is_some(),
+        SymbolicVar::Float(_) => true,
+        SymbolicVar::Slice(_) => false,
+    };
+    match cv {
+        ConcolicEnum::MemoryValue(m) => m.symbolic.as_u64().is_some(),
+        ConcolicEnum::CpuConcolicValue(c) => check_sym(&c.symbolic),
+        ConcolicEnum::ConcolicVar(v) => check_sym(&v.symbolic),
+    }
+}
+
+/// Symbolic SSE4.2 `IntRes2` lane booleans, plus symbolic `(zf, sf)` when
+/// lengths are implicit. Only called when at least one XMM operand is symbolic.
+fn pcmpstr_symbolic<'ctx>(
+    ctx: &'ctx z3::Context,
+    a_sym: &BV<'ctx>,
+    b_sym: &BV<'ctx>,
+    imm8: u8,
+    explicit_lens: Option<(usize, usize)>,
+) -> (Vec<Bool<'ctx>>, Option<(Bool<'ctx>, Bool<'ctx>)>) {
+    let is_word = (imm8 & 0x01) != 0;
+    let is_signed = (imm8 & 0x02) != 0;
+    let agg = (imm8 >> 2) & 0x03;
+    let polarity = (imm8 >> 4) & 0x03;
+    let upper_bound: usize = if is_word { 8 } else { 16 };
+    let lane_bits: u32 = if is_word { 16 } else { 8 };
+
+    let a_lanes: Vec<BV<'ctx>> = (0..upper_bound)
+        .map(|i| a_sym.extract((lane_bits * i as u32) + lane_bits - 1, lane_bits * i as u32))
+        .collect();
+    let b_lanes: Vec<BV<'ctx>> = (0..upper_bound)
+        .map(|j| b_sym.extract((lane_bits * j as u32) + lane_bits - 1, lane_bits * j as u32))
+        .collect();
+
+    let t = Bool::from_bool(ctx, true);
+    let f = Bool::from_bool(ctx, false);
+
+    let (valid_a, valid_b, implicit_flags): (
+        Vec<Bool<'ctx>>,
+        Vec<Bool<'ctx>>,
+        Option<(Bool<'ctx>, Bool<'ctx>)>,
+    ) = match explicit_lens {
+        Some((la, lb)) => (
+            (0..upper_bound)
+                .map(|i| Bool::from_bool(ctx, i < la))
+                .collect(),
+            (0..upper_bound)
+                .map(|j| Bool::from_bool(ctx, j < lb))
+                .collect(),
+            None,
+        ),
+        None => {
+            let zero = BV::from_u64(ctx, 0, lane_bits);
+            let mut va = Vec::with_capacity(upper_bound);
+            let mut vb = Vec::with_capacity(upper_bound);
+            let mut a_has_zero = Vec::with_capacity(upper_bound);
+            let mut b_has_zero = Vec::with_capacity(upper_bound);
+            let mut cur_a = t.clone();
+            let mut cur_b = t.clone();
+            for i in 0..upper_bound {
+                let az = a_lanes[i]._eq(&zero);
+                let bz = b_lanes[i]._eq(&zero);
+                cur_a = Bool::and(ctx, &[&cur_a, &az.not()]);
+                cur_b = Bool::and(ctx, &[&cur_b, &bz.not()]);
+                va.push(cur_a.clone());
+                vb.push(cur_b.clone());
+                a_has_zero.push(az);
+                b_has_zero.push(bz);
+            }
+            let zf_refs: Vec<&Bool<'ctx>> = b_has_zero.iter().collect();
+            let sf_refs: Vec<&Bool<'ctx>> = a_has_zero.iter().collect();
+            (
+                va,
+                vb,
+                Some((Bool::or(ctx, &zf_refs), Bool::or(ctx, &sf_refs))),
+            )
+        }
+    };
+
+    let lane_in_range = |val: &BV<'ctx>, lo: &BV<'ctx>, hi: &BV<'ctx>| -> Bool<'ctx> {
+        if is_signed {
+            Bool::and(ctx, &[&val.bvsge(lo), &val.bvsle(hi)])
+        } else {
+            Bool::and(ctx, &[&val.bvuge(lo), &val.bvule(hi)])
+        }
+    };
+
+    let mut res1: Vec<Bool<'ctx>> = Vec::with_capacity(upper_bound);
+    match agg {
+        // 00: Equal any
+        0 => {
+            for j in 0..upper_bound {
+                if let Some((la, lb)) = explicit_lens {
+                    if j >= lb || la == 0 {
+                        res1.push(f.clone());
+                        continue;
+                    }
+                    let terms: Vec<Bool<'ctx>> =
+                        (0..la).map(|i| a_lanes[i]._eq(&b_lanes[j])).collect();
+                    let refs: Vec<&Bool<'ctx>> = terms.iter().collect();
+                    res1.push(Bool::or(ctx, &refs));
+                } else {
+                    let terms: Vec<Bool<'ctx>> = (0..upper_bound)
+                        .map(|i| Bool::and(ctx, &[&valid_a[i], &a_lanes[i]._eq(&b_lanes[j])]))
+                        .collect();
+                    let refs: Vec<&Bool<'ctx>> = terms.iter().collect();
+                    res1.push(Bool::and(ctx, &[&valid_b[j], &Bool::or(ctx, &refs)]));
+                }
+            }
+        }
+        // 01: Ranges
+        1 => {
+            for j in 0..upper_bound {
+                if let Some((la, lb)) = explicit_lens {
+                    let pair_limit = la & !1;
+                    if j >= lb || pair_limit == 0 {
+                        res1.push(f.clone());
+                        continue;
+                    }
+                    let mut terms = Vec::with_capacity(pair_limit / 2);
+                    let mut i = 0;
+                    while i < pair_limit {
+                        terms.push(lane_in_range(&b_lanes[j], &a_lanes[i], &a_lanes[i + 1]));
+                        i += 2;
+                    }
+                    let refs: Vec<&Bool<'ctx>> = terms.iter().collect();
+                    res1.push(Bool::or(ctx, &refs));
+                } else {
+                    let mut terms = Vec::with_capacity(upper_bound / 2);
+                    let mut i = 0;
+                    while i + 1 < upper_bound {
+                        let ok = lane_in_range(&b_lanes[j], &a_lanes[i], &a_lanes[i + 1]);
+                        terms.push(Bool::and(ctx, &[&valid_a[i + 1], &ok]));
+                        i += 2;
+                    }
+                    let refs: Vec<&Bool<'ctx>> = terms.iter().collect();
+                    res1.push(Bool::and(ctx, &[&valid_b[j], &Bool::or(ctx, &refs)]));
+                }
+            }
+        }
+        // 10: Equal each
+        2 => {
+            for j in 0..upper_bound {
+                if let Some((la, lb)) = explicit_lens {
+                    if j < la && j < lb {
+                        res1.push(a_lanes[j]._eq(&b_lanes[j]));
+                    } else {
+                        res1.push(Bool::from_bool(ctx, j >= la && j >= lb));
+                    }
+                } else {
+                    let both_valid = Bool::and(
+                        ctx,
+                        &[&valid_a[j], &valid_b[j], &a_lanes[j]._eq(&b_lanes[j])],
+                    );
+                    let both_invalid = Bool::and(ctx, &[&valid_a[j].not(), &valid_b[j].not()]);
+                    res1.push(Bool::or(ctx, &[&both_valid, &both_invalid]));
+                }
+            }
+        }
+        // 11: Equal ordered (substring search)
+        _ => {
+            for j in 0..upper_bound {
+                if let Some((la, lb)) = explicit_lens {
+                    let mut terms = Vec::new();
+                    let mut impossible = false;
+                    for k in 0..(upper_bound - j) {
+                        if k >= la {
+                            break;
+                        }
+                        if j + k >= lb {
+                            impossible = true;
+                            break;
+                        }
+                        terms.push(a_lanes[k]._eq(&b_lanes[j + k]));
+                    }
+                    if impossible {
+                        res1.push(f.clone());
+                    } else if terms.is_empty() {
+                        res1.push(t.clone());
+                    } else if terms.len() == 1 {
+                        res1.push(terms.pop().unwrap());
+                    } else {
+                        let refs: Vec<&Bool<'ctx>> = terms.iter().collect();
+                        res1.push(Bool::and(ctx, &refs));
+                    }
+                } else {
+                    let mut terms = Vec::with_capacity(upper_bound - j);
+                    for k in 0..(upper_bound - j) {
+                        let a_invalid = valid_a[k].not();
+                        let both_valid_eq =
+                            Bool::and(ctx, &[&valid_b[j + k], &a_lanes[k]._eq(&b_lanes[j + k])]);
+                        terms.push(Bool::or(ctx, &[&a_invalid, &both_valid_eq]));
+                    }
+                    let refs: Vec<&Bool<'ctx>> = terms.iter().collect();
+                    res1.push(Bool::and(ctx, &refs));
+                }
+            }
+        }
+    }
+
+    let res2: Vec<Bool<'ctx>> = match polarity {
+        1 => res1.into_iter().map(|b| b.not()).collect(),
+        3 => res1
+            .into_iter()
+            .enumerate()
+            .map(|(j, bit)| {
+                if let Some((_, lb)) = explicit_lens {
+                    if j < lb {
+                        bit.not()
+                    } else {
+                        bit
+                    }
+                } else {
+                    valid_b[j].ite(&bit.not(), &bit)
+                }
+            })
+            .collect(),
+        _ => res1,
+    };
+
+    (res2, implicit_flags)
+}
+
+/// Handle SSE4.2 `PCMPESTRI` (`0xd8`), `PCMPESTRM` (`0xd9`),
+/// `PCMPISTRI` (`0xda`), and `PCMPISTRM` (`0xdb`).
+///
+/// pcode inputs: `[op_index, xmm1, xmm2_or_m128, imm8]`.
+/// Output: `ECX` (32-bit index) for `*STRI`, `XMM0` (128-bit mask) for `*STRM`.
+/// Also updates `CF`, `ZF`, `SF`, `OF`, `AF`, `PF` per Intel SDM Volume 2B.
+pub fn handle_pcmpstr<'ctx>(
+    executor: &mut ConcolicExecutor<'ctx>,
+    instruction: Inst,
+    explicit: bool,
+    is_mask: bool,
+) -> Result<(), String> {
+    let a_vn = instruction
+        .inputs
+        .get(1)
+        .ok_or("PCMPSTR missing first XMM operand")?
+        .clone();
+    let b_vn = instruction
+        .inputs
+        .get(2)
+        .ok_or("PCMPSTR missing second XMM/m128 operand")?
+        .clone();
+    let imm8 = get_imm8(&instruction, 3)?;
+
+    let a_cv = executor
+        .varnode_to_concolic(&a_vn)
+        .map_err(|e| e.to_string())?;
+    let b_cv = executor
+        .varnode_to_concolic(&b_vn)
+        .map_err(|e| e.to_string())?;
+
+    let to_u128 = |cv: &ConcolicEnum<'_>| -> u128 {
+        match cv.get_full_concrete_value() {
+            ConcreteVar::LargeInt(chunks) => {
+                let lo = chunks.first().copied().unwrap_or(0) as u128;
+                let hi = chunks.get(1).copied().unwrap_or(0) as u128;
+                lo | (hi << 64)
+            }
+            ConcreteVar::Int(v) => v as u128,
+            other => other.to_u64() as u128,
+        }
+    };
+    let a_c = to_u128(&a_cv);
+    let b_c = to_u128(&b_cv);
+
+    let explicit_lens = if explicit {
+        // Explicit lengths come from EAX (0x0) and EDX (0x10).
+        let eax = executor
+            .get_register_overlay_aware(0x0, 32)
+            .ok_or("PCMPESTR: failed to read EAX")?
+            .concrete
+            .to_u64() as i32;
+        let edx = executor
+            .get_register_overlay_aware(0x10, 32)
+            .ok_or("PCMPESTR: failed to read EDX")?
+            .concrete
+            .to_u64() as i32;
+        Some((eax, edx))
+    } else {
+        None
+    };
+
+    let c = pcmpstr_concrete(a_c, b_c, imm8, explicit_lens);
+    let is_word = (imm8 & 0x01) != 0;
+    let out_sel = (imm8 >> 6) & 0x01;
+    let upper_bound: usize = if is_word { 8 } else { 16 };
+    let ctx = executor.context;
+
+    // Fast path: if both operands are concrete, avoid building any Z3 ASTs.
+    let (cf_s, zf_s, sf_s, of_s, out_res) = if is_concolic_concrete(&a_cv)
+        && is_concolic_concrete(&b_cv)
+    {
+        let cf_s = Bool::from_bool(ctx, c.cf);
+        let zf_s = Bool::from_bool(ctx, c.zf);
+        let sf_s = Bool::from_bool(ctx, c.sf);
+        let of_s = Bool::from_bool(ctx, c.of);
+        if is_mask {
+            let sym = concat_le(&[
+                BV::from_u64(ctx, c.mask as u64, 64),
+                BV::from_u64(ctx, (c.mask >> 64) as u64, 64),
+            ]);
+            (cf_s, zf_s, sf_s, of_s, Err(sym))
+        } else {
+            (
+                cf_s,
+                zf_s,
+                sf_s,
+                of_s,
+                Ok(BV::from_u64(ctx, c.index as u64, 32)),
+            )
+        }
+    } else {
+        let norm128 = |cv: &ConcolicEnum<'ctx>| -> BV<'ctx> {
+            let sym = cv.get_symbolic_value_bv(ctx);
+            let sz = sym.get_size();
+            if sz < 128 {
+                sym.zero_ext(128 - sz)
+            } else if sz > 128 {
+                sym.extract(127, 0)
+            } else {
+                sym
+            }
+        };
+        let a_s = norm128(&a_cv);
+        let b_s = norm128(&b_cv);
+        let clamped = explicit_lens.map(|(eax, edx)| {
+            (
+                (eax.unsigned_abs() as usize).min(upper_bound),
+                (edx.unsigned_abs() as usize).min(upper_bound),
+            )
+        });
+        let (res2_s, implicit_flags) = pcmpstr_symbolic(ctx, &a_s, &b_s, imm8, clamped);
+        let res2_refs: Vec<&Bool<'_>> = res2_s.iter().collect();
+        let cf_s = Bool::or(ctx, &res2_refs);
+        let of_s = res2_s[0].clone();
+        let (zf_s, sf_s) = implicit_flags
+            .unwrap_or_else(|| (Bool::from_bool(ctx, c.zf), Bool::from_bool(ctx, c.sf)));
+
+        if is_mask {
+            let sym = if out_sel == 0 {
+                let one1 = BV::from_u64(ctx, 1, 1);
+                let zero1 = BV::from_u64(ctx, 0, 1);
+                let bits: Vec<BV> = res2_s.iter().map(|b| b.ite(&one1, &zero1)).collect();
+                let low = concat_le(&bits);
+                low.zero_ext(128 - upper_bound as u32)
+            } else {
+                let lane_bits = if is_word { 16 } else { 8 };
+                let all_ones = BV::from_u64(ctx, if is_word { 0xFFFF } else { 0xFF }, lane_bits);
+                let zero = BV::from_u64(ctx, 0, lane_bits);
+                let lanes: Vec<BV> = res2_s.iter().map(|b| b.ite(&all_ones, &zero)).collect();
+                concat_le(&lanes)
+            };
+            (cf_s, zf_s, sf_s, of_s, Err(sym))
+        } else {
+            let mut acc = BV::from_u64(ctx, upper_bound as u64, 32);
+            if out_sel == 0 {
+                for (j, bit) in res2_s.iter().enumerate().rev() {
+                    acc = bit.ite(&BV::from_u64(ctx, j as u64, 32), &acc);
+                }
+            } else {
+                for (j, bit) in res2_s.iter().enumerate() {
+                    acc = bit.ite(&BV::from_u64(ctx, j as u64, 32), &acc);
+                }
+            }
+            (cf_s, zf_s, sf_s, of_s, Ok(acc))
+        }
+    };
+
+    // Update the 6 SSE4.2 status flags (CF=0x200, PF=0x202, AF=0x204, ZF=0x206, SF=0x207, OF=0x20b).
+    let false_sym = Bool::from_bool(ctx, false);
+    for (offset, concrete_flag, sym_flag) in [
+        (0x200u64, c.cf, cf_s),
+        (0x202u64, false, false_sym.clone()),
+        (0x204u64, false, false_sym),
+        (0x206u64, c.zf, zf_s),
+        (0x207u64, c.sf, sf_s),
+        (0x20bu64, c.of, of_s),
+    ] {
+        let flag_cv = ConcolicVar::new_concrete_and_symbolic_bool(concrete_flag, sym_flag, ctx, 8);
+        executor.set_register_overlay_aware(offset, flag_cv, 8)?;
+    }
+
+    match out_res {
+        Ok(idx_sym) => {
+            // On x86-64, writing a 32-bit GPR (`ECX`, offset 0x8) zero-extends
+            // to the full 64-bit register (`RCX`). Go's `indexbody` relies on
+            // the upper 32 bits of `RCX` being zero when it immediately does
+            // `ADDQ CX, DI`.
+            if let Some(Varnode {
+                var: Var::Register(offset, _),
+                size,
+            }) = instruction.output.as_ref()
+            {
+                if size.to_bitvector_size() == 32 {
+                    let out64 = ConcolicVar::new_concrete_and_symbolic_int(
+                        c.index as u64,
+                        idx_sym.zero_ext(32),
+                        ctx,
+                    );
+                    return executor.set_register_overlay_aware(*offset, out64, 64);
+                }
+            }
+            let out_cv = ConcolicVar::new_concrete_and_symbolic_int(c.index as u64, idx_sym, ctx);
+            executor.handle_output(instruction.output.as_ref(), out_cv)
+        }
+        Err(mask_sym) => write_xmm_result(executor, &instruction, c.mask, mask_sym),
+    }
+}
+
 /// Handle VMOVDQU - Move Unaligned Packed Integer Values (AVX)
 ///
 /// Not implemented for AMD64 Opteron G1 (lacks AVX support).
@@ -1782,8 +2380,8 @@ pub fn handle_pshufw(executor: &mut ConcolicExecutor, instruction: Inst) -> Resu
 #[cfg(test)]
 mod simd_shuffle_tests {
     use super::{
-        pshufb_byte_map, pshufb_concrete, pshufhw_word_map, pshuflw_word_map,
-        shuffle_words_concrete, word16,
+        concat_le, pcmpstr_concrete, pcmpstr_symbolic, pshufb_byte_map, pshufb_concrete,
+        pshufhw_word_map, pshuflw_word_map, shuffle_words_concrete, word16, Ast, BV,
     };
 
     // Words packed little-endian: w0 in bits[15:0], w7 in bits[127:112].
@@ -1899,5 +2497,333 @@ mod simd_shuffle_tests {
             assert_eq!(*sel, Some(i));
         }
         assert_eq!(pshufb_concrete(data, &map), data);
+    }
+
+    fn str_to_u128(s: &str) -> u128 {
+        let mut bytes = [0u8; 16];
+        let b = s.as_bytes();
+        let n = b.len().min(16);
+        bytes[..n].copy_from_slice(&b[..n]);
+        u128::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn pcmpestri_equal_ordered_go_strings_index() {
+        // Issue #59: PCMPESTRI imm8=0x0c (unsigned bytes, equal ordered, positive, LSB).
+        // Pattern "consul" (len 6) in "hashicorp/consul" (len 16) -> match at index 10.
+        let pat = str_to_u128("consul");
+        let hay = str_to_u128("hashicorp/consul");
+        let r = pcmpstr_concrete(pat, hay, 0x0c, Some((6, 16)));
+        assert_eq!(r.index, 10);
+        assert!(r.cf);
+        assert!(!r.zf); // len_b == 16
+        assert!(r.sf); // len_a == 6 < 16
+        assert!(!r.of);
+
+        // Partial match at tail of 16-byte chunk: "aws" in "xxxxxxxxxxxxxxaw" -> index 14.
+        let r_tail = pcmpstr_concrete(
+            str_to_u128("aws"),
+            str_to_u128("xxxxxxxxxxxxxxaw"),
+            0x0c,
+            Some((3, 16)),
+        );
+        assert_eq!(r_tail.index, 14);
+        assert!(r_tail.cf);
+
+        // No match: "zzz" in "hashicorp/consul" -> index 16, CF=0.
+        let r_none = pcmpstr_concrete(str_to_u128("zzz"), hay, 0x0c, Some((3, 16)));
+        assert_eq!(r_none.index, 16);
+        assert!(!r_none.cf);
+        assert!(!r_none.of);
+
+        // Match at index 0 sets OF=1.
+        let r_zero = pcmpstr_concrete(str_to_u128("hash"), hay, 0x0c, Some((4, 16)));
+        assert_eq!(r_zero.index, 0);
+        assert!(r_zero.cf);
+        assert!(r_zero.of);
+    }
+
+    #[test]
+    fn pcmpstr_all_aggregation_and_polarity_modes() {
+        // Equal any (0x00): find any of "/:" in "hashicorp/consul" -> '/' at index 9.
+        let r = pcmpstr_concrete(
+            str_to_u128("/:"),
+            str_to_u128("hashicorp/consul"),
+            0x00,
+            Some((2, 16)),
+        );
+        assert_eq!(r.index, 9);
+        assert!(r.cf);
+
+        // Ranges (0x04): unsigned byte range ['A'..'Z'] in "abcDef" -> 'D' at index 3.
+        let r = pcmpstr_concrete(str_to_u128("AZ"), str_to_u128("abcDef"), 0x04, Some((2, 6)));
+        assert_eq!(r.index, 3);
+        assert!(r.cf);
+        assert!(r.zf);
+
+        // Equal each + masked negative (0x38 = equal_each(0x08) | masked_neg(0x30)):
+        // first differing byte between "hello!" and "helXo!" -> index 3.
+        let r = pcmpstr_concrete(
+            str_to_u128("hello!"),
+            str_to_u128("helXo!"),
+            0x38,
+            Some((6, 6)),
+        );
+        assert_eq!(r.index, 3);
+        assert!(r.cf);
+
+        // MSB selection (bit 6 = 0x40): last '/' in "a/b/c/d" -> index 5.
+        let r = pcmpstr_concrete(str_to_u128("/"), str_to_u128("a/b/c/d"), 0x40, Some((1, 7)));
+        assert_eq!(r.index, 5);
+
+        // Implicit lengths (PCMPISTRI): NUL-terminated strings.
+        let r = pcmpstr_concrete(str_to_u128("cd"), str_to_u128("abcdef"), 0x0c, None);
+        assert_eq!(r.index, 2);
+        assert!(r.cf && r.zf && r.sf);
+
+        // Byte-mask output (PCMPESTRM with bit 6 = 0x40): '/' in "a/b/" -> bytes 1 and 3 are 0xFF.
+        let r = pcmpstr_concrete(str_to_u128("/"), str_to_u128("a/b/"), 0x40, Some((1, 4)));
+        assert_eq!(r.int_res2, 0b1010);
+        assert_eq!(byte_at(r.mask, 0), 0x00);
+        assert_eq!(byte_at(r.mask, 1), 0xFF);
+        assert_eq!(byte_at(r.mask, 2), 0x00);
+        assert_eq!(byte_at(r.mask, 3), 0xFF);
+
+        // Explicit length i32::MIN clamps cleanly without overflow.
+        let r = pcmpstr_concrete(
+            str_to_u128("a"),
+            str_to_u128("a"),
+            0x0c,
+            Some((i32::MIN, i32::MIN)),
+        );
+        assert_eq!(r.index, 0);
+        assert!(!r.zf && !r.sf);
+    }
+
+    #[test]
+    fn pcmpestri_symbolic_solves_substring_search() {
+        use z3::{Config, Context, SatResult, Solver};
+
+        let cfg = Config::new();
+        let ctx = Context::new(&cfg);
+
+        // Concrete needle "/" (len 1), symbolic 4-byte haystack b[0..4].
+        let a_sym = BV::from_u64(&ctx, b'/' as u64, 64).zero_ext(64);
+        let b0 = BV::new_const(&ctx, "b0", 8);
+        let b1 = BV::new_const(&ctx, "b1", 8);
+        let b2 = BV::new_const(&ctx, "b2", 8);
+        let b3 = BV::new_const(&ctx, "b3", 8);
+        let b_low = concat_le(&[b0.clone(), b1.clone(), b2.clone(), b3.clone()]).zero_ext(32);
+        let b_sym = concat_le(&[b_low, BV::from_u64(&ctx, 0, 64)]);
+
+        let (res2, _) = pcmpstr_symbolic(&ctx, &a_sym, &b_sym, 0x0c, Some((1, 4)));
+        let mut idx = BV::from_u64(&ctx, 16, 32);
+        for j in (0..16).rev() {
+            idx = res2[j].ite(&BV::from_u64(&ctx, j as u64, 32), &idx);
+        }
+
+        // Asking for match at index 2 must force b2 == '/' and b0 != '/' and b1 != '/'.
+        let s = Solver::new(&ctx);
+        s.assert(&idx._eq(&BV::from_u64(&ctx, 2, 32)));
+        assert_eq!(s.check(), SatResult::Sat);
+        let m = s.get_model().unwrap();
+        assert_ne!(m.eval(&b0, true).unwrap().as_u64().unwrap(), b'/' as u64);
+        assert_ne!(m.eval(&b1, true).unwrap().as_u64().unwrap(), b'/' as u64);
+        assert_eq!(m.eval(&b2, true).unwrap().as_u64().unwrap(), b'/' as u64);
+    }
+
+    #[test]
+    fn handle_callother_pcmpestri_zero_extends_rcx_sets_flags_and_pcmpestrm_writes_high_xmm() {
+        use crate::concolic::Logger;
+        use parser::parser::Size;
+        use z3::{Config, Context};
+
+        let cfg = Config::new();
+        let ctx = Box::leak(Box::new(Context::new(&cfg)));
+        let logger = Logger::new("/dev/null", false).unwrap();
+        let trace_logger = Logger::new("/dev/null", false).unwrap();
+        let mut executor =
+            super::ConcolicExecutor::new_for_tests(ctx, logger, trace_logger).unwrap();
+
+        // Seed RCX with stale non-zero upper 32 bits (like a Go heap pointer before PCMPESTRI).
+        executor
+            .set_register_overlay_aware(
+                0x8,
+                super::ConcolicVar::new_concrete_and_symbolic_int(
+                    0xdead_beef_1234_5678,
+                    BV::from_u64(ctx, 0xdead_beef_1234_5678, 64),
+                    ctx,
+                ),
+                64,
+            )
+            .unwrap();
+        // EAX = 6 (pattern "consul"), EDX = 16 (haystack "hashicorp/consul").
+        executor
+            .set_register_overlay_aware(
+                0x0,
+                super::ConcolicVar::new_concrete_and_symbolic_int(6, BV::from_u64(ctx, 6, 64), ctx),
+                64,
+            )
+            .unwrap();
+        executor
+            .set_register_overlay_aware(
+                0x10,
+                super::ConcolicVar::new_concrete_and_symbolic_int(
+                    16,
+                    BV::from_u64(ctx, 16, 64),
+                    ctx,
+                ),
+                64,
+            )
+            .unwrap();
+
+        let seed_xmm_unique = |exec: &mut super::ConcolicExecutor<'static>, id: u64, val: u128| {
+            let lo = val as u64;
+            let hi = (val >> 64) as u64;
+            exec.unique_variables.insert(
+                format!("Unique(0x{:x})", id),
+                super::ConcolicVar::new_concrete_and_symbolic_large_int(
+                    vec![lo, hi],
+                    vec![BV::from_u64(ctx, lo, 64), BV::from_u64(ctx, hi, 64)],
+                    ctx,
+                ),
+            );
+        };
+        seed_xmm_unique(&mut executor, 0x6880, str_to_u128("consul"));
+        seed_xmm_unique(&mut executor, 0x6881, str_to_u128("hashicorp/consul"));
+
+        // Exact Issue #59 instruction shape: CALLOTHER 0xd8 -> Register(8, Word), imm8=0xc.
+        let pcmpestri = super::Inst {
+            opcode: super::Opcode::CallOther,
+            output: Some(super::Varnode {
+                var: super::Var::Register(0x8, Size::Word),
+                size: Size::Word,
+            }),
+            inputs: vec![
+                super::Varnode {
+                    var: super::Var::Const("0xd8".to_string()),
+                    size: Size::Word,
+                },
+                super::Varnode {
+                    var: super::Var::Unique(0x6880),
+                    size: Size::DoubleQuad,
+                },
+                super::Varnode {
+                    var: super::Var::Unique(0x6881),
+                    size: Size::DoubleQuad,
+                },
+                super::Varnode {
+                    var: super::Var::Const("0xc".to_string()),
+                    size: Size::Quad,
+                },
+            ],
+        };
+        super::handle_callother(&mut executor, pcmpestri).expect("PCMPESTRI should succeed");
+
+        // Full 64-bit RCX must be 10 (upper 32 bits zeroed!).
+        let rcx = executor
+            .get_register_overlay_aware(0x8, 64)
+            .unwrap()
+            .concrete
+            .to_u64();
+        assert_eq!(rcx, 10, "ECX write must zero-extend to RCX");
+        assert_eq!(
+            executor
+                .get_register_overlay_aware(0x200, 8)
+                .unwrap()
+                .concrete
+                .to_u64(),
+            1,
+            "CF must be 1"
+        );
+        assert_eq!(
+            executor
+                .get_register_overlay_aware(0x206, 8)
+                .unwrap()
+                .concrete
+                .to_u64(),
+            0,
+            "ZF must be 0"
+        );
+        assert_eq!(
+            executor
+                .get_register_overlay_aware(0x207, 8)
+                .unwrap()
+                .concrete
+                .to_u64(),
+            1,
+            "SF must be 1"
+        );
+        assert_eq!(
+            executor
+                .get_register_overlay_aware(0x20b, 8)
+                .unwrap()
+                .concrete
+                .to_u64(),
+            0,
+            "OF must be 0"
+        );
+
+        // PCMPESTRM (0xd9, imm8=0x40: equal-any byte mask) for '/' in "hashicorp/consul"
+        // -> byte 9 (in the HIGH 64-bit chunk of XMM0!) must be 0xFF.
+        executor
+            .set_register_overlay_aware(
+                0x0,
+                super::ConcolicVar::new_concrete_and_symbolic_int(1, BV::from_u64(ctx, 1, 64), ctx),
+                64,
+            )
+            .unwrap();
+        seed_xmm_unique(&mut executor, 0x6882, str_to_u128("/"));
+        let pcmpestrm = super::Inst {
+            opcode: super::Opcode::CallOther,
+            output: Some(super::Varnode {
+                var: super::Var::Register(0x1200, Size::DoubleQuad),
+                size: Size::DoubleQuad,
+            }),
+            inputs: vec![
+                super::Varnode {
+                    var: super::Var::Const("0xd9".to_string()),
+                    size: Size::Word,
+                },
+                super::Varnode {
+                    var: super::Var::Unique(0x6882),
+                    size: Size::DoubleQuad,
+                },
+                super::Varnode {
+                    var: super::Var::Unique(0x6881),
+                    size: Size::DoubleQuad,
+                },
+                super::Varnode {
+                    var: super::Var::Const("0x40".to_string()),
+                    size: Size::Quad,
+                },
+            ],
+        };
+        super::handle_callother(&mut executor, pcmpestrm).expect("PCMPESTRM should succeed");
+        let (xmm0_c, _) = super::read_xmm_operand(
+            &mut executor,
+            &super::Varnode {
+                var: super::Var::Register(0x1200, Size::DoubleQuad),
+                size: Size::DoubleQuad,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            byte_at(xmm0_c, 9),
+            0xFF,
+            "XMM0 high-half byte 9 must be 0xFF"
+        );
+        assert_eq!(byte_at(xmm0_c, 0), 0x00);
+
+        // Unhandled CALLOTHER returns Err instead of calling process::exit(1).
+        let bogus = super::Inst {
+            opcode: super::Opcode::CallOther,
+            output: None,
+            inputs: vec![super::Varnode {
+                var: super::Var::Const("0x3ff".to_string()),
+                size: Size::Word,
+            }],
+        };
+        assert!(super::handle_callother(&mut executor, bogus).is_err());
     }
 }
