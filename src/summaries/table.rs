@@ -422,6 +422,19 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             name: "runtime.publicationBarrier",
             effect: SummaryEffect::Nop,
         },
+        // GC finalizer / reachability bookkeeping: `SetFinalizer` validates
+        // that `obj` lies inside a Go GC arena span (`runtime.spanOf`), which
+        // throws on objects allocated from Zorya's synthetic summary heap
+        // (e.g. `*os.file` inside `os.newFile`). Finalizers never run in
+        // concolic mode, so modelling them as no-ops is sound.
+        FunctionSummary {
+            name: "runtime.SetFinalizer",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "runtime.KeepAlive",
+            effect: SummaryEffect::Nop,
+        },
         // ─── Syscall helpers (avoid deep tracing) ───────────────────────
         // Go syscall-scheduler bookkeeping (`entersyscall`/`exitsyscall`)
         // manipulates per-M/per-P scheduler fields and calls `systemstack`,
