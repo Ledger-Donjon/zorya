@@ -4,13 +4,16 @@
 
 /// Overlay path analysis module for exploring untaken paths
 /// This performs full concolic execution on unexplored paths using copy-on-write state
+use crate::concolic::ConcreteVar;
 use crate::executor::ConcolicExecutor;
+use crate::state::cpu_state::CpuConcolicValue;
 use crate::state::overlay_state::OverlayState;
 use crate::summaries::SummaryTable;
 use parser::parser::{Inst, Opcode};
 use std::collections::BTreeMap;
 use std::io::Write;
 use z3::ast::Bool;
+use z3::{Params, SatResult, Solver};
 
 pub const DEFAULT_MAX_OVERLAY_DEPTH: usize = 30;
 
@@ -184,12 +187,7 @@ pub fn analyze_untaken_path_with_overlay<'ctx>(
     // Overlay-entry path condition φ: the main path condition accumulated up
     // to this branch, conjoined with the gate that selects the untaken
     // (vulnerable) branch. This is the *clean* predicate describing the input
-    // class that reaches the branch. It must NOT be mixed with the branch
-    // constraints the overlay accumulates afterwards: the overlay keeps the
-    // original concrete input, so those later constraints are derived from that
-    // concrete value and would contradict the gate (making φ trivially UNSAT).
-    // We hand this clean φ to plugins at overlay end so they can Z3-solve the
-    // triggering input for anything they observed on this path.
+    // class that reaches the branch.
     let overlay_entry_phi: Vec<Bool<'ctx>> = {
         let mut v = saved_constraint_vector.clone();
         if let Some(gate) = &explored_gate {
@@ -198,41 +196,65 @@ pub fn analyze_untaken_path_with_overlay<'ctx>(
         v
     };
 
-    // Overlay execution explores the untaken branch. Attach that gate so events
-    // emitted from overlay concolic execution instructions carry the correct path predicate.
-    if let Some(gate) = explored_gate {
-        executor.constraint_vector.push(gate);
-    }
+    // Concretize the overlay's symbolic inputs (registers and memory bytes)
+    // from a Z3 model of `overlay_entry_phi` before stepping into the untaken
+    // branch. Without this, the overlay keeps the original run's concrete
+    // values (which satisfy ¬gate), so subsequent branches inside loops (such
+    // as Ragel/lexer binary searches) can follow an impossible path and trip
+    // false-positive bounds panics.
+    let concretize_outcome =
+        concretize_overlay_from_phi(executor, &overlay_entry_phi, rip_offset);
 
-    // Execute instructions using the existing executor infrastructure
-    executor.go_sched.overlay_spawn_pc = None;
-    let result = execute_with_overlay(executor, untaken_address, instructions_map, max_depth);
-
-    // Before tearing down the overlay, give plugins a chance to reason about
-    // what they observed on this untaken path. We pass the clean overlay-entry
-    // φ (main path ∧ gate) so a detector like TOCTOU can Z3-solve the concrete
-    // inputs that drive a check it recorded here and remember them for
-    // reporting once we are back on the real path.
-    let candidates_before = crate::state::race_report::with_store(|s| s.candidates.len());
-    executor.dispatch_overlay_end(&overlay_entry_phi);
-    let branch_pc = saved_current_address.unwrap_or(0);
-    if let Some(spawn_pc) = executor.go_sched.overlay_spawn_pc.take() {
-        executor.go_overlay_spawn_candidate(branch_pc, spawn_pc, &overlay_entry_phi);
-    }
-    let added = crate::state::race_report::with_store(|s| {
-        for c in &mut s.candidates[candidates_before..] {
-            c.branch_pc = branch_pc;
+    let result = match concretize_outcome {
+        OverlayConcretizeOutcome::Unsat => {
+            log!(
+                executor.state.logger,
+                "[OVERLAY] overlay_entry_phi is UNSAT; untaken branch at 0x{:x} is unreachable, skipping overlay",
+                untaken_address
+            );
+            OverlayPathAnalysisResult::Safe
         }
-        s.candidates.len() > candidates_before
-    });
-    if !added {
-        executor.go_static_spawn_candidate(
-            branch_pc,
-            untaken_address,
-            &overlay_entry_phi,
-            instructions_map,
-        );
-    }
+        OverlayConcretizeOutcome::Concretized { .. } | OverlayConcretizeOutcome::Skipped => {
+            // Overlay execution explores the untaken branch. Attach that gate so events
+            // emitted from overlay concolic execution instructions carry the correct path predicate.
+            if let Some(gate) = explored_gate {
+                executor.constraint_vector.push(gate);
+            }
+
+            // Execute instructions using the existing executor infrastructure
+            executor.go_sched.overlay_spawn_pc = None;
+            let exec_result =
+                execute_with_overlay(executor, untaken_address, instructions_map, max_depth);
+
+            // Before tearing down the overlay, give plugins a chance to reason about
+            // what they observed on this untaken path. We pass the clean overlay-entry
+            // φ (main path ∧ gate) so a detector like TOCTOU can Z3-solve the concrete
+            // inputs that drive a check it recorded here and remember them for
+            // reporting once we are back on the real path.
+            let candidates_before =
+                crate::state::race_report::with_store(|s| s.candidates.len());
+            executor.dispatch_overlay_end(&overlay_entry_phi);
+            let branch_pc = saved_current_address.unwrap_or(0);
+            if let Some(spawn_pc) = executor.go_sched.overlay_spawn_pc.take() {
+                executor.go_overlay_spawn_candidate(branch_pc, spawn_pc, &overlay_entry_phi);
+            }
+            let added = crate::state::race_report::with_store(|s| {
+                for c in &mut s.candidates[candidates_before..] {
+                    c.branch_pc = branch_pc;
+                }
+                s.candidates.len() > candidates_before
+            });
+            if !added {
+                executor.go_static_spawn_candidate(
+                    branch_pc,
+                    untaken_address,
+                    &overlay_entry_phi,
+                    instructions_map,
+                );
+            }
+            exec_result
+        }
+    };
 
     // Collect metrics before clearing overlay state
     if executor.overlay_state.is_some() {
@@ -996,4 +1018,238 @@ fn log_overlay_metrics<'ctx>(executor: &mut ConcolicExecutor<'ctx>) {
         executor.state.logger,
         "╚══════════════════════════════════════════════════════════════════════╝\n"
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayConcretizeOutcome {
+    /// No constraints to solve, or Z3 timed out — proceed with existing concrete state.
+    Skipped,
+    /// `overlay_entry_phi` is unsatisfiable; the untaken branch is unreachable.
+    Unsat,
+    /// Updated concrete values in the overlay from a Z3 model of `overlay_entry_phi`.
+    Concretized { regs: usize, bytes: usize },
+}
+
+/// Solve `overlay_entry_phi` with a bounded Z3 query and concretize the
+/// overlay's symbolic registers and memory bytes from the resulting model.
+fn concretize_overlay_from_phi<'ctx>(
+    executor: &mut ConcolicExecutor<'ctx>,
+    overlay_entry_phi: &[Bool<'ctx>],
+    rip_offset: u64,
+) -> OverlayConcretizeOutcome {
+    if overlay_entry_phi.is_empty() {
+        return OverlayConcretizeOutcome::Skipped;
+    }
+
+    let solver = Solver::new(executor.context);
+    let mut params = Params::new(executor.context);
+    params.set_u32("timeout", 500);
+    solver.set_params(&params);
+
+    for constraint in overlay_entry_phi {
+        solver.assert(constraint);
+    }
+
+    match solver.check() {
+        SatResult::Unsat => OverlayConcretizeOutcome::Unsat,
+        SatResult::Unknown => {
+            log!(
+                executor.state.logger,
+                "[OVERLAY] Z3 timed out concretizing overlay_entry_phi; proceeding with base concrete state"
+            );
+            OverlayConcretizeOutcome::Skipped
+        }
+        SatResult::Sat => {
+            let Some(model) = solver.get_model() else {
+                return OverlayConcretizeOutcome::Skipped;
+            };
+            let Some(overlay) = executor.overlay_state.as_mut() else {
+                return OverlayConcretizeOutcome::Skipped;
+            };
+            let (regs, bytes) = {
+                let cpu = match executor.state.cpu_state.lock() {
+                    Ok(c) => c,
+                    Err(_) => return OverlayConcretizeOutcome::Skipped,
+                };
+                let regions = match executor.state.memory.regions.read() {
+                    Ok(r) => r,
+                    Err(_) => return OverlayConcretizeOutcome::Skipped,
+                };
+                apply_model_to_overlay(overlay, &cpu, &regions, &model, executor.context, rip_offset)
+            };
+            if regs > 0 || bytes > 0 {
+                log!(
+                    executor.state.logger,
+                    "[OVERLAY] Concretized overlay from Z3 model: {} register(s), {} memory byte(s)",
+                    regs,
+                    bytes
+                );
+            }
+            OverlayConcretizeOutcome::Concretized { regs, bytes }
+        }
+    }
+}
+
+/// Apply a Z3 model to an [`OverlayState`] by updating the concrete values of
+/// symbolic registers and symbolic memory bytes (copy-on-write, never mutating
+/// base state). Uses `model_completion = false` so unconstrained variables
+/// (such as pointer registers) keep their real concrete values.
+fn apply_model_to_overlay<'ctx>(
+    overlay: &mut OverlayState<'ctx>,
+    base_cpu: &crate::state::cpu_state::CpuState<'ctx>,
+    regions: &[crate::state::memory_x86_64::MemoryRegion<'ctx>],
+    model: &z3::Model<'ctx>,
+    ctx: &'ctx z3::Context,
+    rip_offset: u64,
+) -> (usize, usize) {
+    const RSP_OFFSET: u64 = 0x20;
+    const RBP_OFFSET: u64 = 0x28;
+
+    let mut updated_regs = 0usize;
+    for (&offset, reg_val) in &base_cpu.registers {
+        if offset == rip_offset || offset == RSP_OFFSET || offset == RBP_OFFSET {
+            continue;
+        }
+        let ConcreteVar::Int(cur_concrete) = reg_val.concrete else {
+            continue;
+        };
+        let sym_bv = reg_val.symbolic.to_bv(ctx);
+        if sym_bv.get_size() > 64 || sym_bv.as_u64().is_some() {
+            continue;
+        }
+        if let Some(new_val) = model.eval(&sym_bv, false).and_then(|v| v.as_u64()) {
+            if new_val != cur_concrete {
+                overlay.cpu_overlay.register_overlay.insert(
+                    offset,
+                    CpuConcolicValue {
+                        concrete: ConcreteVar::Int(new_val),
+                        symbolic: reg_val.symbolic.clone(),
+                        ctx,
+                    },
+                );
+                updated_regs += 1;
+            }
+        }
+    }
+
+    let mut updated_bytes = 0usize;
+    for region in regions {
+        if region.symbolic_data.is_empty() {
+            continue;
+        }
+        for (&offset, sym_bv) in &region.symbolic_data {
+            if sym_bv.as_u64().is_some() {
+                continue;
+            }
+            if let Some(new_val) = model.eval(sym_bv.as_ref(), false).and_then(|v| v.as_u64()) {
+                let new_byte = (new_val & 0xff) as u8;
+                if region.concrete_data.get(offset).copied() != Some(new_byte) {
+                    let mem_overlay = overlay.get_or_create_memory_overlay(region);
+                    if mem_overlay.write_concrete_byte(offset, new_byte).is_ok() {
+                        updated_bytes += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (updated_regs, updated_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::concolic::ConcolicVar;
+    use crate::state::cpu_state::CpuState;
+    use crate::state::memory_x86_64::MemoryX86_64;
+    use crate::state::virtual_file_system::VirtualFileSystem;
+    use std::rc::Rc;
+    use std::sync::RwLock;
+    use z3::ast::{Ast, BV};
+    use z3::{Config, Context};
+
+    #[test]
+    fn apply_model_concretizes_constrained_inputs_and_preserves_unconstrained_ptrs() {
+        let cfg = Config::new();
+        let ctx = Context::new(&cfg);
+        let mut cpu = CpuState::new(&ctx);
+        let vfs = Rc::new(RwLock::new(VirtualFileSystem::new()));
+        let memory = MemoryX86_64::new(&ctx, vfs).unwrap();
+
+        let base: u64 = 0x7000_0000_0000;
+        memory.mmap(base, 4096, 0x3, 0x30, -1, 0).unwrap();
+
+        // Symbolic byte str_byte_0 (concretely 't' = 0x74) in memory and in R8.
+        let str_byte_0 = BV::new_const(&ctx, "str_byte_0", 8);
+        memory
+            .write_memory(base, &[0x74u8], &[Some(Rc::new(str_byte_0.clone()))])
+            .unwrap();
+
+        let r8_offset = cpu.resolve_offset_from_register_name("R8").unwrap();
+        let r8_sym = str_byte_0.zero_ext(56);
+        cpu.set_register_value_by_offset(
+            r8_offset,
+            ConcolicVar::new_concrete_and_symbolic_int(0x74, r8_sym, &ctx),
+            64,
+        )
+        .unwrap();
+
+        // Unconstrained symbolic pointer in RAX (must keep its valid concrete address).
+        let str_ptr = BV::new_const(&ctx, "str__ptr", 64);
+        cpu.set_register_value_by_offset(
+            0x0,
+            ConcolicVar::new_concrete_and_symbolic_int(base, str_ptr, &ctx),
+            64,
+        )
+        .unwrap();
+
+        // Solve gate: str_byte_0 == 0xcb.
+        let solver = Solver::new(&ctx);
+        solver.assert(&str_byte_0._eq(&BV::from_u64(&ctx, 0xcb, 8)));
+        assert_eq!(solver.check(), SatResult::Sat);
+        let model = solver.get_model().unwrap();
+
+        let rip_offset = cpu.resolve_offset_from_register_name("RIP").unwrap();
+        let mut overlay = OverlayState::new(&cpu, rip_offset, 0xce6539, &ctx).unwrap();
+
+        let (regs, bytes) = {
+            let regions = memory.regions.read().unwrap();
+            apply_model_to_overlay(&mut overlay, &cpu, &regions, &model, &ctx, rip_offset)
+        };
+        assert_eq!(regs, 1);
+        assert_eq!(bytes, 1);
+
+        // Overlay R8 and memory byte 0 are now 0xcb.
+        assert_eq!(
+            overlay
+                .cpu_overlay
+                .get_register_by_offset(r8_offset, 64)
+                .unwrap()
+                .concrete
+                .to_u64(),
+            0xcb
+        );
+        let regions = memory.regions.read().unwrap();
+        let (ov_bytes, _) = overlay.read_memory(base, 1, &regions[0]).unwrap();
+        assert_eq!(ov_bytes, vec![0xcb]);
+
+        // Unconstrained RAX keeps its real concrete pointer, and base state is untouched.
+        assert_eq!(
+            overlay
+                .cpu_overlay
+                .get_register_by_offset(0x0, 64)
+                .unwrap()
+                .concrete
+                .to_u64(),
+            base
+        );
+        assert_eq!(regions[0].concrete_data[0], 0x74);
+        assert_eq!(
+            cpu.get_register_by_offset(r8_offset, 64)
+                .unwrap()
+                .concrete
+                .to_u64(),
+            0x74
+        );
+    }
 }
