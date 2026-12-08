@@ -109,6 +109,60 @@ pub fn apply<'ctx>(
             ApplyOutcome::Ok
         }
 
+        SummaryEffect::MakeSlice => {
+            // Go ABI for runtime.makeslice(et *_type, len, cap int) unsafe.Pointer:
+            //   Input:  RAX=et (*abi.Type, Size_ at offset 0), RBX=len, RCX=cap
+            //   Output: RAX=ptr (RBX/RCX/RDI preserved)
+            let (et_ptr, len, cap) = {
+                let cpu_lock = cpu.lock().unwrap();
+                let et_ptr = cpu_lock
+                    .get_register_by_offset(0x0, 64) // RAX = et
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                let len = cpu_lock
+                    .get_register_by_offset(0x18, 64) // RBX = len
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                let cap = cpu_lock
+                    .get_register_by_offset(0x8, 64) // RCX = cap
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                (et_ptr, len, cap)
+            };
+
+            let elem_size: u64 = if et_ptr != 0 {
+                memory
+                    .read_memory(et_ptr, 8)
+                    .ok()
+                    .and_then(|(bytes, _)| bytes.try_into().ok().map(u64::from_le_bytes))
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+
+            const MAX_SLICE_BYTES: u64 = 256 * 1024;
+            let elems = cap.max(len).max(1);
+            let total_bytes = elems
+                .saturating_mul(elem_size)
+                .clamp(16, MAX_SLICE_BYTES);
+            let dst_ptr = *heap_ptr;
+            *heap_ptr += (total_bytes + 15) & !15;
+
+            let zeros = vec![0u8; total_bytes as usize];
+            let _ = memory.write_bytes(dst_ptr, &zeros);
+
+            let ptr_cv = ConcolicVar::new_concrete_and_symbolic_int(
+                dst_ptr,
+                BV::from_u64(z3_ctx, dst_ptr, 64),
+                z3_ctx,
+            );
+            let _ = cpu
+                .lock()
+                .unwrap()
+                .set_register_value_by_offset(0x0, ptr_cv, 64); // RAX = ptr
+            ApplyOutcome::Ok
+        }
+
         SummaryEffect::GrowSlice => {
             // Go 1.20+ ABI for runtime.growslice(oldPtr, newLen, oldCap, num, et):
             //   Input:  RAX=oldPtr, RBX=newLen, RCX=oldCap, RDI=num, RSI=et (*abi.Type)
@@ -539,5 +593,41 @@ mod tests {
             i64::from_le_bytes(out_bytes.try_into().unwrap()),
             22
         );
+    }
+
+    #[test]
+    fn makeslice_allocates_cap_times_elem_size_and_preserves_regs() {
+        let cfg = Config::new();
+        let ctx = Context::new(&cfg);
+        let cpu = Rc::new(Mutex::new(CpuState::new(&ctx)));
+        let vfs = Rc::new(RwLock::new(VirtualFileSystem::new()));
+        let memory = MemoryX86_64::new(&ctx, vfs).unwrap();
+
+        let base: u64 = 0x7000_0000_0000;
+        memory.mmap(base, 64 * 1024, 0x3, 0x30, -1, 0).unwrap();
+
+        // Fake abi.Type for `string` (Size_ = 16).
+        let et_ptr = base;
+        memory.write_bytes(et_ptr, &16u64.to_le_bytes()).unwrap();
+
+        let mk = |v: u64| {
+            ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx)
+        };
+        {
+            let mut c = cpu.lock().unwrap();
+            c.set_register_value_by_offset(0x0, mk(et_ptr), 64).unwrap(); // RAX = et
+            c.set_register_value_by_offset(0x18, mk(3), 64).unwrap();     // RBX = len
+            c.set_register_value_by_offset(0x8, mk(5), 64).unwrap();      // RCX = cap
+        }
+
+        let mut heap_ptr = base + 0x1000;
+        apply(&SummaryEffect::MakeSlice, &ctx, &cpu, &memory, &mut heap_ptr);
+
+        // Allocated 5 * 16 = 80 bytes -> heap_ptr advanced by 80 (16-byte aligned).
+        assert_eq!(heap_ptr, base + 0x1000 + 80);
+        let c = cpu.lock().unwrap();
+        assert_eq!(c.get_register_by_offset(0x0, 64).unwrap().concrete.to_u64(), base + 0x1000);
+        assert_eq!(c.get_register_by_offset(0x18, 64).unwrap().concrete.to_u64(), 3);
+        assert_eq!(c.get_register_by_offset(0x8, 64).unwrap().concrete.to_u64(), 5);
     }
 }

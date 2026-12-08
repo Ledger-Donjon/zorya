@@ -28,6 +28,15 @@ pub enum SummaryEffect {
     /// Models: `runtime.rawbyteslice(size int) []byte`
     AllocSlice,
 
+    /// Allocates a Go slice backing array of `cap * et.Size_` zeroed bytes and
+    /// returns the pointer in RAX without clobbering RBX/RCX/RDI.
+    /// Models: `runtime.makeslice(et *_type, len, cap int) unsafe.Pointer`
+    ///
+    /// Go ABI:
+    ///   Input:  RAX=et (*abi.Type), RBX=len, RCX=cap
+    ///   Output: RAX=ptr
+    MakeSlice,
+
     /// Grows a Go slice backing array and preserves its existing elements
     /// (both concrete and symbolic bytes).
     /// Models: `runtime.growslice(oldPtr unsafe.Pointer, newLen, oldCap, num int, et *_type) slice`
@@ -215,7 +224,11 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
         },
         FunctionSummary {
             name: "runtime.makeslice",
-            effect: SummaryEffect::AllocSlice,
+            effect: SummaryEffect::MakeSlice,
+        },
+        FunctionSummary {
+            name: "runtime.makeslice64",
+            effect: SummaryEffect::MakeSlice,
         },
         // ─── Size helpers ─────────────────────────────────────────────────
         FunctionSummary {
