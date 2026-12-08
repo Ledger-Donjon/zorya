@@ -350,7 +350,7 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
         },
         FunctionSummary {
             name: "runtime.slicebytetostring",
-            effect: SummaryEffect::AllocSlice,
+            effect: SummaryEffect::StringToSliceByte,
         },
         FunctionSummary {
             name: "runtime.concatstrings",
@@ -517,14 +517,11 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             name: "runtime.exitsyscall",
             effect: SummaryEffect::Nop,
         },
-        FunctionSummary {
-            name: "syscall.ByteSliceFromString",
-            effect: SummaryEffect::AllocSlice,
-        },
-        FunctionSummary {
-            name: "syscall.BytePtrFromString",
-            effect: SummaryEffect::Alloc,
-        },
+        // `syscall.ByteSliceFromString` and `syscall.BytePtrFromString` are
+        // intentionally NOT summarized: summarizing them with `AllocSlice`/
+        // `Alloc` zeroes path bytes and turns every `os.Stat`/`os.Open` path
+        // into `""`. Executing their short Go bodies preserves real (and
+        // symbolic) path strings for TOCTOU and VFS syscalls.
         // ─── Process management (return zero = "child exited ok") ─────────
         FunctionSummary {
             name: "syscall.Wait4",
