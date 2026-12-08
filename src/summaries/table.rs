@@ -435,6 +435,27 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             name: "runtime.KeepAlive",
             effect: SummaryEffect::Nop,
         },
+        // `sync.Pool` pins the current P via `runtime_procPin() int` to index
+        // per-P local pools. On Zorya's synthetic goroutines `g.m.p.id` can be
+        // out of bounds for `p.local`, triggering `panicBounds` in `pinSlow`.
+        // Returning P id 0 keeps every `sync.Pool` lookup in bounds while
+        // letting `Pool.Get`/`Pool.New` run normally.
+        FunctionSummary {
+            name: "sync.runtime_procPin",
+            effect: SummaryEffect::ReturnZero,
+        },
+        FunctionSummary {
+            name: "runtime.procPin",
+            effect: SummaryEffect::ReturnZero,
+        },
+        FunctionSummary {
+            name: "sync.runtime_procUnpin",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "runtime.procUnpin",
+            effect: SummaryEffect::Nop,
+        },
         // ─── Syscall helpers (avoid deep tracing) ───────────────────────
         // Go syscall-scheduler bookkeeping (`entersyscall`/`exitsyscall`)
         // manipulates per-M/per-P scheduler fields and calls `systemstack`,
