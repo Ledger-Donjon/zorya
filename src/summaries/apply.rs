@@ -183,9 +183,14 @@ pub fn apply<'ctx>(
                 BV::from_u64(z3_ctx, dst_ptr, 64),
                 z3_ctx,
             );
+            let effective_len = if elem_size == 0 {
+                new_len
+            } else {
+                new_len.min(new_cap)
+            };
             let len_cv = ConcolicVar::new_concrete_and_symbolic_int(
-                new_len,
-                BV::from_u64(z3_ctx, new_len, 64),
+                effective_len,
+                BV::from_u64(z3_ctx, effective_len, 64),
                 z3_ctx,
             );
             let cap_cv = ConcolicVar::new_concrete_and_symbolic_int(
@@ -199,6 +204,57 @@ pub fn apply<'ctx>(
                 let _ = cpu_lock.set_register_value_by_offset(0x18, len_cv, 64); // RBX = len
                 let _ = cpu_lock.set_register_value_by_offset(0x8, cap_cv, 64); // RCX = cap
             }
+            ApplyOutcome::Ok
+        }
+
+        SummaryEffect::IndexByteBody => {
+            // Go `indexbytebody` asm ABI (entered from IndexByte*.abi0):
+            //   Input:  RSI(0x30)=ptr, RBX(0x18)=len, AL(0x0)=needle, R8(0x80)=&ret
+            //   Output: *R8 = first index (0..len-1) or -1 (0xffff_ffff_ffff_ffff)
+            let (ptr, len, needle, out_ptr) = {
+                let cpu_lock = cpu.lock().unwrap();
+                let ptr = cpu_lock
+                    .get_register_by_offset(0x30, 64) // RSI
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                let len = cpu_lock
+                    .get_register_by_offset(0x18, 64) // RBX
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                let needle = (cpu_lock
+                    .get_register_by_offset(0x0, 64) // RAX (AL)
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0)
+                    & 0xff) as u8;
+                let out_ptr = cpu_lock
+                    .get_register_by_offset(0x80, 64) // R8
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                (ptr, len, needle, out_ptr)
+            };
+
+            let mut found: u64 = u64::MAX; // -1 (not found)
+            if ptr != 0 && len > 0 {
+                let scan_len = len.min(65536) as usize;
+                if let Ok((bytes, _)) = memory.read_memory(ptr, scan_len) {
+                    if let Some(pos) = bytes.iter().position(|&b| b == needle) {
+                        found = pos as u64;
+                    }
+                }
+            }
+
+            if out_ptr != 0 {
+                let _ = memory.write_bytes(out_ptr, &found.to_le_bytes());
+            }
+            let ret_cv = ConcolicVar::new_concrete_and_symbolic_int(
+                found,
+                BV::from_u64(z3_ctx, found, 64),
+                z3_ctx,
+            );
+            let _ = cpu
+                .lock()
+                .unwrap()
+                .set_register_value_by_offset(0x0, ret_cv, 64);
             ApplyOutcome::Ok
         }
 
@@ -432,5 +488,56 @@ mod tests {
         assert_eq!(u64::from_le_bytes(copied[0..8].try_into().unwrap()), elem0);
         assert_eq!(u64::from_le_bytes(copied[8..16].try_into().unwrap()), elem1);
         assert_eq!(u64::from_le_bytes(copied[16..24].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn indexbytebody_returns_index_or_minus_one() {
+        let cfg = Config::new();
+        let ctx = Context::new(&cfg);
+        let cpu = Rc::new(Mutex::new(CpuState::new(&ctx)));
+        let vfs = Rc::new(RwLock::new(VirtualFileSystem::new()));
+        let memory = MemoryX86_64::new(&ctx, vfs).unwrap();
+
+        let base: u64 = 0x7000_0000_0000;
+        memory.mmap(base, 4096, 0x3, 0x30, -1, 0).unwrap();
+
+        let path = b"/tmp/tf-zorya-fixture/.terraform.tfstate.lock.info";
+        memory.write_bytes(base, path).unwrap();
+        let out_ptr = base + 0x200;
+
+        let mk = |v: u64| {
+            ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx)
+        };
+        let mut heap_ptr = base + 0x400;
+
+        // 1) Search for NUL byte (0x00) -> not found (-1).
+        {
+            let mut c = cpu.lock().unwrap();
+            c.set_register_value_by_offset(0x30, mk(base), 64).unwrap();
+            c.set_register_value_by_offset(0x18, mk(path.len() as u64), 64)
+                .unwrap();
+            c.set_register_value_by_offset(0x0, mk(0), 64).unwrap();
+            c.set_register_value_by_offset(0x80, mk(out_ptr), 64)
+                .unwrap();
+        }
+        apply(&SummaryEffect::IndexByteBody, &ctx, &cpu, &memory, &mut heap_ptr);
+        let (out_bytes, _) = memory.read_memory(out_ptr, 8).unwrap();
+        assert_eq!(
+            i64::from_le_bytes(out_bytes.try_into().unwrap()),
+            -1
+        );
+
+        // 2) Search for '.' -> index 22.
+        {
+            let mut c = cpu.lock().unwrap();
+            c.set_register_value_by_offset(0x0, mk(b'.' as u64), 64)
+                .unwrap();
+        }
+        apply(&SummaryEffect::IndexByteBody, &ctx, &cpu, &memory, &mut heap_ptr);
+        let (out_bytes, _) = memory.read_memory(out_ptr, 8).unwrap();
+        assert_eq!(
+            i64::from_le_bytes(out_bytes.try_into().unwrap()),
+            22
+        );
     }
 }

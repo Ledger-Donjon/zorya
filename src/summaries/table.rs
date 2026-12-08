@@ -37,6 +37,15 @@ pub enum SummaryEffect {
     ///   Output: RAX=newPtr, RBX=newLen, RCX=newCap
     GrowSlice,
 
+    /// Searches a byte buffer for a single byte, avoiding AVX2 `VPCMPEQB` in
+    /// Go's `indexbytebody` assembly routine.
+    /// Models: `indexbytebody` (called by `internal/bytealg.IndexByte*.abi0`)
+    ///
+    /// Go asm ABI:
+    ///   Input:  RSI=ptr, RBX=len, AL=needle, R8=&ret (*int64)
+    ///   Output: *R8 = index (or -1 if not found), RAX = same
+    IndexByteBody,
+
     /// Converts a Go string to a `[]byte` by allocating a new buffer and
     /// copying the source string bytes (including symbolic values) into it.
     /// Models: `runtime.stringtoslicebyte(buf *[tmpBuf]byte, s string) []byte`
@@ -336,25 +345,25 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             effect: SummaryEffect::ReturnZero,
         },
         // ─── String / byte helpers ──────────────────────────────────────
+        // Note: `internal/bytealg.IndexByteString*`, `indexbytebody`,
+        // `runtime.concatstrings`, and `runtime.rawstringtmp` are intentionally
+        // NOT summarized:
+        // - `IndexByteString`/`indexbytebody` returning 0 makes
+        //   `syscall.ByteSliceFromString` think every path contains a NUL byte
+        //   at index 0 (`EINVAL`), blocking all `os.Stat`/`os.Open` syscalls.
+        // - `concatstrings`/`rawstringtmp` with `AllocSlice` misread a pointer
+        //   register as length (4096 zero bytes), breaking `filepath.Clean`
+        //   and `os.MkdirAll`.
+        // Exact byte-scan summary for `indexbytebody` (avoids AVX2 `VPCMPEQB`
+        // panic on strings/paths > 32 bytes while returning real indices / -1).
         FunctionSummary {
-            name: "internal/bytealg.IndexByteString",
-            effect: SummaryEffect::ReturnZero,
-        },
-        FunctionSummary {
-            name: "internal/bytealg.IndexByteString.abi0",
-            effect: SummaryEffect::ReturnZero,
+            name: "indexbytebody",
+            effect: SummaryEffect::IndexByteBody,
         },
         FunctionSummary {
             name: "runtime.slicebytetostring",
             effect: SummaryEffect::StringToSliceByte,
         },
-        // Note: `indexbytebody`, `runtime.concatstrings`, and
-        // `runtime.rawstringtmp` are intentionally NOT summarized:
-        // - `indexbytebody` returning 0 makes `syscall.ByteSliceFromString`
-        //   think every path contains a NUL byte at index 0 (`EINVAL`).
-        // - `concatstrings`/`rawstringtmp` with `AllocSlice` misread a pointer
-        //   register as length (4096 zero bytes), breaking `filepath.Clean`
-        //   and `os.MkdirAll`.
         // ─── Interface conversion (allocates for boxing) ────────────────
         FunctionSummary {
             name: "runtime.convT",
