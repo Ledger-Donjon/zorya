@@ -391,7 +391,7 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
         // ─── Sync / runtime scheduling (no-ops for concolic) ────────────
         FunctionSummary {
             name: "runtime.procPin",
-            effect: SummaryEffect::Nop,
+            effect: SummaryEffect::ReturnZero,
         },
         FunctionSummary {
             name: "runtime.procUnpin",
@@ -445,15 +445,46 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             effect: SummaryEffect::ReturnZero,
         },
         FunctionSummary {
-            name: "runtime.procPin",
-            effect: SummaryEffect::ReturnZero,
-        },
-        FunctionSummary {
             name: "sync.runtime_procUnpin",
             effect: SummaryEffect::Nop,
         },
+        // Go runtime semaphore primitives used by `sync`, `internal/poll`, etc.
+        // Hashing synthetic heap addresses (`0x7000_0000_...`) inside
+        // `runtime.(*semTable).rootFor` can produce out-of-bounds table indices.
         FunctionSummary {
-            name: "runtime.procUnpin",
+            name: "runtime.semrelease",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "runtime.semrelease1",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "runtime.semacquire",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "runtime.semacquire1",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "internal/poll.runtime_Semrelease",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "internal/poll.runtime_Semacquire",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "sync.runtime_Semrelease",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "sync.runtime_Semacquire",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "sync.runtime_SemacquireMutex",
             effect: SummaryEffect::Nop,
         },
         // ─── Syscall helpers (avoid deep tracing) ───────────────────────
