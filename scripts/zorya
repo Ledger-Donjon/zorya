@@ -882,18 +882,21 @@ generate_dumps() {
   echo "Running command: $CMD"
   echo ""
 
-  # Step 1: Pcode generation (cached per binary SHA-256)
+  # Step 1: Pcode generation (cached per binary SHA-256 in an immutable .base.txt
+  # so appending libc/ld-linux pcode on each run never grows the cached file)
   launcher_phase_begin pcode_generation
   PCODE_FILE="$PCODE_GENERATOR_DIR/results/$(basename "$BIN_PATH")_low_pcode.txt"
+  PCODE_BASE_FILE="$PCODE_GENERATOR_DIR/results/$(basename "$BIN_PATH")_low_pcode.base.txt"
   PCODE_HASH_FILE="$PCODE_GENERATOR_DIR/results/$(basename "$BIN_PATH")_low_pcode.sha256"
   BIN_SHA256="$(sha256sum -- "$BIN_PATH" 2>/dev/null | awk '{print $1}')"
   FORCE_PCODE="${ZORYA_FORCE_PCODE:-0}"
   if [[ "$FORCE_PCODE" != "1" && "$FORCE_PCODE" != "true" \
-        && -s "$PCODE_FILE" && -f "$PCODE_HASH_FILE" \
+        && -s "$PCODE_BASE_FILE" && -f "$PCODE_HASH_FILE" \
         && -n "$BIN_SHA256" && "$(tr -d '[:space:]' < "$PCODE_HASH_FILE")" == "$BIN_SHA256" ]]; then
-    echo "[PCODE] Reusing cached $PCODE_FILE (same binary sha256; set ZORYA_FORCE_PCODE=1 to regenerate)."
+    echo "[PCODE] Reusing cached $PCODE_BASE_FILE (same binary sha256; set ZORYA_FORCE_PCODE=1 to regenerate)."
+    cp --reflink=auto -f "$PCODE_BASE_FILE" "$PCODE_FILE"
   else
-    rm -f "$PCODE_HASH_FILE"
+    rm -f "$PCODE_HASH_FILE" "$PCODE_BASE_FILE"
     (
       cd "$PCODE_GENERATOR_DIR" || exit 1
       # Pin CARGO_TARGET_DIR to avoid sandbox-injected paths.
@@ -902,6 +905,7 @@ generate_dumps() {
     ) || { echo "Pcode generation failed."; launcher_abort_status error; exit 1; }
     [[ ! -s "$PCODE_FILE" ]] && { echo "Pcode generation failed."; launcher_abort_status error; exit 1; }
     if [[ -n "$BIN_SHA256" ]]; then
+      cp --reflink=auto -f "$PCODE_FILE" "$PCODE_BASE_FILE"
       printf '%s\n' "$BIN_SHA256" > "$PCODE_HASH_FILE"
     fi
   fi
