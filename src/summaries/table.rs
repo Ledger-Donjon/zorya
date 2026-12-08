@@ -423,6 +423,25 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             effect: SummaryEffect::Nop,
         },
         // ─── Syscall helpers (avoid deep tracing) ───────────────────────
+        // Go syscall-scheduler bookkeeping (`entersyscall`/`exitsyscall`)
+        // manipulates per-M/per-P scheduler fields and calls `systemstack`,
+        // which hits `runtime.badsystemstack` on synthetic goroutine stacks.
+        FunctionSummary {
+            name: "runtime.entersyscall",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "runtime.entersyscallblock",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "runtime.reentersyscall",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "runtime.exitsyscall",
+            effect: SummaryEffect::Nop,
+        },
         FunctionSummary {
             name: "syscall.ByteSliceFromString",
             effect: SummaryEffect::AllocSlice,
@@ -743,6 +762,42 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             name: "fmt.Errorf",
             effect: SummaryEffect::ReturnZero,
         },
+        // ─── log I/O (side-effect only; reaches sync.Pool via log.getBuffer) ─
+        // Standard library `log` functions use `sync.Pool` internally (same as
+        // `fmt`), which panics on uninitialized per-P state in concolic mode.
+        // Fatal/Panic variants are intentionally NOT summarized.
+        FunctionSummary {
+            name: "log.Printf",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "log.Println",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "log.Print",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "log.(*Logger).Printf",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "log.(*Logger).Println",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "log.(*Logger).Print",
+            effect: SummaryEffect::Nop,
+        },
+        FunctionSummary {
+            name: "log.(*Logger).Output",
+            effect: SummaryEffect::ReturnZero,
+        },
+        FunctionSummary {
+            name: "log.(*Logger).output",
+            effect: SummaryEffect::ReturnZero,
+        },
         // ─── os I/O (called by fmt; also side-effect only) ──────────────
         FunctionSummary {
             name: "os.(*File).Write",
@@ -778,6 +833,24 @@ mod tests {
         assert!(matches!(
             table.lookup("runtime.growslice"),
             Some(SummaryEffect::GrowSlice)
+        ));
+        assert!(matches!(
+            table.lookup("log.Printf"),
+            Some(SummaryEffect::Nop)
+        ));
+        assert!(matches!(
+            table.lookup("log.(*Logger).Output"),
+            Some(SummaryEffect::ReturnZero)
+        ));
+        assert!(table.lookup("log.Fatalf").is_none());
+        assert!(table.lookup("log.Panicf").is_none());
+        assert!(matches!(
+            table.lookup("runtime.entersyscall"),
+            Some(SummaryEffect::Nop)
+        ));
+        assert!(matches!(
+            table.lookup("runtime.exitsyscall"),
+            Some(SummaryEffect::Nop)
         ));
         assert!(table.lookup("main.dispatch").is_none());
     }
