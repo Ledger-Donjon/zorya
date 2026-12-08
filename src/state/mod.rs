@@ -42,3 +42,57 @@ pub use thread_manager::{
     CheckpointType, ContextKind, OSThread, SchedulingPolicy, ThreadManager, ThreadStatus,
 };
 pub use virtual_file_system::VirtualFileSystem;
+
+/// Compute the lowercase hex SHA-256 of `path` using `sha256sum`.
+pub fn sha256_of_file(path: &str) -> Option<String> {
+    let out = std::process::Command::new("sha256sum")
+        .arg("--")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
+/// True when `force_env` is not set to `1`/`true`, every file in
+/// `artifact_paths` exists and is non-empty, and `hash_file` matches
+/// `binary_hash`.
+pub fn cache_matches_binary(
+    artifact_paths: &[&str],
+    hash_file: &str,
+    binary_hash: Option<&str>,
+    force_env: &str,
+) -> bool {
+    let forced = std::env::var(force_env)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if forced {
+        return false;
+    }
+    let Some(expected) = binary_hash else {
+        return false;
+    };
+    let all_present = artifact_paths.iter().all(|p| {
+        std::fs::metadata(p)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    });
+    if !all_present {
+        return false;
+    }
+    std::fs::read_to_string(hash_file)
+        .map(|h| h.trim() == expected)
+        .unwrap_or(false)
+}
+
+/// Persist `binary_hash` into `hash_file` after regenerating a cached artifact.
+pub fn write_cache_hash(hash_file: &str, binary_hash: Option<&str>) {
+    if let Some(hash) = binary_hash {
+        let _ = std::fs::write(hash_file, format!("{}\n", hash));
+    }
+}

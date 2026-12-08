@@ -28,10 +28,18 @@ pub fn precompute_panic_reach(
     binary_path: &str,
 ) -> Result<(PanicReachSet, PanicReachRanges, PanicReachStats), Box<dyn Error>> {
     let out_file = "results/panic_reachable.txt";
+    let out_hash_file = "results/panic_reachable.sha256";
     let xref_file = "results/xref_addresses.txt";
-    // Run the Python precompute if output is missing/empty, or xrefs are newer, or forced via env
-    let mut need_run = !Path::new(out_file).exists()
-        || fs::metadata(out_file).map(|m| m.len() == 0).unwrap_or(true);
+    let bin_hash = crate::state::sha256_of_file(binary_path);
+
+    // Run the Python precompute if output is missing/empty, binary sha256
+    // changed, xrefs are newer, or forced via env.
+    let mut need_run = !crate::state::cache_matches_binary(
+        &[out_file],
+        out_hash_file,
+        bin_hash.as_deref(),
+        "PANIC_REACH_FORCE",
+    );
 
     if !need_run && Path::new(out_file).exists() && Path::new(xref_file).exists() {
         if let (Ok(out_meta), Ok(xref_meta)) = (fs::metadata(out_file), fs::metadata(xref_file)) {
@@ -44,14 +52,11 @@ pub fn precompute_panic_reach(
     }
 
     if !need_run {
-        if let Ok(force) = std::env::var("PANIC_REACH_FORCE") {
-            let force = force == "1" || force.to_lowercase() == "true";
-            if force {
-                need_run = true;
-            }
-        }
+        crate::tprintln!("[PANIC-REACH] Reusing cached results/panic_reachable.txt (same binary sha256; set PANIC_REACH_FORCE=1 to recompute).");
     }
+
     if need_run {
+        let _ = fs::remove_file(out_hash_file);
         // Stream subprocess output line-by-line so it appears in both the
         // terminal and execution_trace.txt via tprintln!.
         let mut child = Command::new("python3")
@@ -84,6 +89,7 @@ pub fn precompute_panic_reach(
         if !status.success() {
             return Err("precompute_panic_reach.py failed".into());
         }
+        crate::state::write_cache_hash(out_hash_file, bin_hash.as_deref());
     }
 
     // Load the set and ranges from file, and parse statistics from header comments

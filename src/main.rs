@@ -725,77 +725,93 @@ fn main() -> Result<(), Box<dyn Error>> {
             // --- Go branch ---
             "go" => {
                 let func_signatures_path = "results/function_signatures_go.json";
+                let runtime_g_path = "results/runtime_g_offsets.json";
+                let sig_hash_path = "results/function_signatures_go.sha256";
+                let bin_hash = zorya::state::sha256_of_file(&binary_path);
 
-                // Step 1: Extract runtime.g struct offsets (goid, etc.) for goroutine ID tracking.
-                // The Go tool parses DWARF to find the runtime.g struct layout and writes
-                // results/runtime_g_offsets.json, which is loaded at runtime by runtime_info.rs.
-                // NOTE: The Go tool also writes function_signatures_go.json; step 2 overwrites it
-                // with the more complete llvm-dwarfdump output, which is why we run Go first.
-                let zorya_dir = env::var("ZORYA_DIR")?;
-                let go_tool_dir = format!("{}/scripts/get-funct-arg-types", zorya_dir);
-                log!(
-                    executor.state.logger,
-                    "Extracting runtime.g offsets from DWARF..."
-                );
-                let abs_binary = std::fs::canonicalize(&binary_path)
-                    .unwrap_or_else(|_| std::path::Path::new(&binary_path).to_path_buf());
-                let abs_signatures =
-                    std::fs::canonicalize(func_signatures_path).unwrap_or_else(|_| {
-                        std::env::current_dir().unwrap().join(func_signatures_path)
-                    });
-                let go_out = std::process::Command::new("go")
-                    .arg("run")
-                    .arg(".")
-                    .arg(abs_binary.to_str().unwrap_or(&binary_path))
-                    .arg(abs_signatures.to_str().unwrap_or(func_signatures_path))
-                    .arg("--extract-runtime-g")
-                    .current_dir(&go_tool_dir)
-                    .output();
-                match go_out {
-                    Ok(o) if o.status.success() => {
-                        log!(
-                            executor.state.logger,
-                            "runtime.g offsets extracted successfully."
-                        );
-                    }
-                    Ok(o) => {
-                        log!(
-                            executor.state.logger,
-                            "Warning: runtime.g extraction failed: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                        );
-                    }
-                    Err(e) => {
-                        log!(
-                            executor.state.logger,
-                            "Warning: Could not run Go tool for runtime.g extraction: {}",
-                            e
-                        );
-                    }
-                }
+                if zorya::state::cache_matches_binary(
+                    &[func_signatures_path, runtime_g_path],
+                    sig_hash_path,
+                    bin_hash.as_deref(),
+                    "ZORYA_FORCE_SIGNATURES",
+                ) {
+                    tprintln!("[DWARF] Reusing cached Go function signatures & runtime.g offsets (same binary sha256; set ZORYA_FORCE_SIGNATURES=1 to regenerate).");
+                } else {
+                    let _ = std::fs::remove_file(sig_hash_path);
 
-                // Step 2: Extract full function signatures with llvm-dwarfdump (Python).
-                // This runs AFTER the Go tool so its output (which covers all functions
-                // including unexported ones like parseID) is the final version.
-                log!(
-                    executor.state.logger,
-                    "Extracting Go function signatures using llvm-dwarfdump..."
-                );
-                let llvm_script = format!(
-                    "{}/scripts/llvm_extract_function_signatures.py",
-                    env::var("ZORYA_DIR")?
-                );
-                let out = std::process::Command::new("python3")
-                    .arg(&llvm_script)
-                    .arg(&binary_path)
-                    .arg(func_signatures_path)
-                    .output()?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "llvm-dwarfdump extraction failed: {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                    .into());
+                    // Step 1: Extract runtime.g struct offsets (goid, etc.) for goroutine ID tracking.
+                    // The Go tool parses DWARF to find the runtime.g struct layout and writes
+                    // results/runtime_g_offsets.json, which is loaded at runtime by runtime_info.rs.
+                    // NOTE: The Go tool also writes function_signatures_go.json; step 2 overwrites it
+                    // with the more complete llvm-dwarfdump output, which is why we run Go first.
+                    let zorya_dir = env::var("ZORYA_DIR")?;
+                    let go_tool_dir = format!("{}/scripts/get-funct-arg-types", zorya_dir);
+                    log!(
+                        executor.state.logger,
+                        "Extracting runtime.g offsets from DWARF..."
+                    );
+                    let abs_binary = std::fs::canonicalize(&binary_path)
+                        .unwrap_or_else(|_| std::path::Path::new(&binary_path).to_path_buf());
+                    let abs_signatures =
+                        std::fs::canonicalize(func_signatures_path).unwrap_or_else(|_| {
+                            std::env::current_dir().unwrap().join(func_signatures_path)
+                        });
+                    let go_out = std::process::Command::new("go")
+                        .arg("run")
+                        .arg(".")
+                        .arg(abs_binary.to_str().unwrap_or(&binary_path))
+                        .arg(abs_signatures.to_str().unwrap_or(func_signatures_path))
+                        .arg("--extract-runtime-g")
+                        .current_dir(&go_tool_dir)
+                        .output();
+                    match go_out {
+                        Ok(o) if o.status.success() => {
+                            log!(
+                                executor.state.logger,
+                                "runtime.g offsets extracted successfully."
+                            );
+                        }
+                        Ok(o) => {
+                            log!(
+                                executor.state.logger,
+                                "Warning: runtime.g extraction failed: {}",
+                                String::from_utf8_lossy(&o.stderr)
+                            );
+                        }
+                        Err(e) => {
+                            log!(
+                                executor.state.logger,
+                                "Warning: Could not run Go tool for runtime.g extraction: {}",
+                                e
+                            );
+                        }
+                    }
+
+                    // Step 2: Extract full function signatures with llvm-dwarfdump (Python).
+                    // This runs AFTER the Go tool so its output (which covers all functions
+                    // including unexported ones like parseID) is the final version.
+                    log!(
+                        executor.state.logger,
+                        "Extracting Go function signatures using llvm-dwarfdump..."
+                    );
+                    let llvm_script = format!(
+                        "{}/scripts/llvm_extract_function_signatures.py",
+                        env::var("ZORYA_DIR")?
+                    );
+                    let out = std::process::Command::new("python3")
+                        .arg(&llvm_script)
+                        .arg(&binary_path)
+                        .arg(func_signatures_path)
+                        .output()?;
+                    if !out.status.success() {
+                        return Err(format!(
+                            "llvm-dwarfdump extraction failed: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        )
+                        .into());
+                    }
+
+                    zorya::state::write_cache_hash(sig_hash_path, bin_hash.as_deref());
                 }
 
                 log!(
@@ -3309,7 +3325,7 @@ fn get_cross_references(binary_path: &str) -> Result<(), Box<dyn Error>> {
         .unwrap_or(false);
     let xref_path = Path::new("results/xref_addresses.txt");
     let xref_hash_path = Path::new("results/xref_addresses.sha256");
-    let binary_hash = sha256_of_file(binary_path);
+    let binary_hash = zorya::state::sha256_of_file(binary_path);
     let xref_cached = xref_path.exists()
         && fs::metadata(xref_path)
             .map(|m| m.len() > 0)
@@ -3594,17 +3610,6 @@ fn data_accesses(insts: &[Inst]) -> Vec<(Vec<DataLoc>, Vec<DataLoc>)> {
 }
 
 /// Hex sha256 of a file, via coreutils `sha256sum`. `None` if it can't be computed.
-fn sha256_of_file(path: &str) -> Option<String> {
-    let out = Command::new("sha256sum").arg(path).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
-}
-
 // Function to preprocess the p-code file and return a map of addresses to instructions
 fn preprocess_pcode_file(
     path: &str,

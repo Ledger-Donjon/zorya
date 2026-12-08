@@ -469,6 +469,10 @@ if [[ -n "$ANALYSES" ]]; then
     echo "WARNING: channel-safety checks Go channels; it finds nothing in a $SOURCE_LANG binary."
   fi
 
+  if [[ "$ARGS" == "none" ]]; then
+    echo "WARNING: no --arg given; the binary runs with no arguments. Input-gated bugs behind an argc/os.Args length check (or behind concrete argument values) are unreachable until you pass a seed with --arg, for example --arg 1 + 1."
+  fi
+
   has_analysis memory-safety && export ZORYA_MEM_SAFETY_ORACLES="${ZORYA_MEM_SAFETY_ORACLES:-1}"
   has_analysis arithmetic && export ZORYA_INT_ARITH_ORACLES="${ZORYA_INT_ARITH_ORACLES:-1}"
   if ! has_analysis panic && ! has_analysis memory-safety && ! has_analysis arithmetic; then
@@ -878,15 +882,29 @@ generate_dumps() {
   echo "Running command: $CMD"
   echo ""
 
-  # Step 1: Pcode generation
+  # Step 1: Pcode generation (cached per binary SHA-256)
   launcher_phase_begin pcode_generation
-  cd "$PCODE_GENERATOR_DIR" || exit 1
-  # Pin CARGO_TARGET_DIR to avoid sandbox-injected paths.
-  CARGO_TARGET_DIR="$PCODE_GENERATOR_DIR/target" \
-    RUSTFLAGS="--cap-lints=allow" cargo run --release "$BIN_PATH" --low-pcode
-
   PCODE_FILE="$PCODE_GENERATOR_DIR/results/$(basename "$BIN_PATH")_low_pcode.txt"
-  [[ ! -f "$PCODE_FILE" ]] && { echo "Pcode generation failed."; launcher_abort_status error; exit 1; }
+  PCODE_HASH_FILE="$PCODE_GENERATOR_DIR/results/$(basename "$BIN_PATH")_low_pcode.sha256"
+  BIN_SHA256="$(sha256sum -- "$BIN_PATH" 2>/dev/null | awk '{print $1}')"
+  FORCE_PCODE="${ZORYA_FORCE_PCODE:-0}"
+  if [[ "$FORCE_PCODE" != "1" && "$FORCE_PCODE" != "true" \
+        && -s "$PCODE_FILE" && -f "$PCODE_HASH_FILE" \
+        && -n "$BIN_SHA256" && "$(tr -d '[:space:]' < "$PCODE_HASH_FILE")" == "$BIN_SHA256" ]]; then
+    echo "[PCODE] Reusing cached $PCODE_FILE (same binary sha256; set ZORYA_FORCE_PCODE=1 to regenerate)."
+  else
+    rm -f "$PCODE_HASH_FILE"
+    (
+      cd "$PCODE_GENERATOR_DIR" || exit 1
+      # Pin CARGO_TARGET_DIR to avoid sandbox-injected paths.
+      CARGO_TARGET_DIR="$PCODE_GENERATOR_DIR/target" \
+        RUSTFLAGS="--cap-lints=allow" cargo run --release -- "$BIN_PATH" --low-pcode
+    ) || { echo "Pcode generation failed."; launcher_abort_status error; exit 1; }
+    [[ ! -s "$PCODE_FILE" ]] && { echo "Pcode generation failed."; launcher_abort_status error; exit 1; }
+    if [[ -n "$BIN_SHA256" ]]; then
+      printf '%s\n' "$BIN_SHA256" > "$PCODE_HASH_FILE"
+    fi
+  fi
   launcher_phase_end
 
   # Step 2: Generate dumps

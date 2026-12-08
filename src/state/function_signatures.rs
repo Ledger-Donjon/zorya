@@ -112,6 +112,22 @@ pub fn precompute_function_signatures_via_ghidra(
     binary_path: &str,
     _executor: &mut ConcolicExecutor,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let trace_file = "results/function_signature.txt";
+    let json_file = "results/function_signature.json";
+    let hash_file = "results/function_signature.sha256";
+    let bin_hash = crate::state::sha256_of_file(binary_path);
+
+    if crate::state::cache_matches_binary(
+        &[json_file],
+        hash_file,
+        bin_hash.as_deref(),
+        "ZORYA_FORCE_SIGNATURES",
+    ) {
+        crate::tprintln!("[GHIDRA] Reusing cached results/function_signature.json (same binary sha256; set ZORYA_FORCE_SIGNATURES=1 to regenerate).");
+        return Ok(());
+    }
+    let _ = fs::remove_file(hash_file);
+
     // Read GHIDRA_INSTALL_DIR from environment (or use fallback).
     let ghidra_path =
         env::var("GHIDRA_INSTALL_DIR").unwrap_or_else(|_| String::from("~/ghidra_11.0.3_PUBLIC/"));
@@ -121,7 +137,6 @@ pub fn precompute_function_signatures_via_ghidra(
     let project_name = "ghidra-project";
     // Use the new script that processes all functions.
     let post_script_path = "scripts/ghidra_get_all_function_args.py";
-    let trace_file = "results/function_signature.txt";
 
     // Ensure the Ghidra project directory exists; create it if it doesn't.
     if !Path::new(project_path).exists() {
@@ -188,6 +203,7 @@ pub fn precompute_function_signatures_via_ghidra(
         "Ghidra analysis complete. Function signatures written to {}",
         trace_file
     );
+    crate::state::write_cache_hash(hash_file, bin_hash.as_deref());
     Ok(())
 }
 
@@ -270,16 +286,69 @@ pub fn load_go_function_args_map(
     executor: &mut ConcolicExecutor,
 ) -> Result<FunctionArgsMap, Box<dyn std::error::Error>> {
     let func_signatures_path = "results/function_signatures_go.json";
+    let runtime_g_path = "results/runtime_g_offsets.json";
+    let hash_file = "results/function_signatures_go.sha256";
+    let bin_hash = crate::state::sha256_of_file(binary_path);
 
-    // Check if we need to regenerate signatures
-    if !Path::new(func_signatures_path).exists() {
+    if crate::state::cache_matches_binary(
+        &[func_signatures_path, runtime_g_path],
+        hash_file,
+        bin_hash.as_deref(),
+        "ZORYA_FORCE_SIGNATURES",
+    ) {
+        crate::tprintln!("[DWARF] Reusing cached Go function signatures & runtime.g offsets (same binary sha256; set ZORYA_FORCE_SIGNATURES=1 to regenerate).");
+    } else {
+        let _ = fs::remove_file(hash_file);
+
+        // Step 1: Extract runtime.g struct offsets (writes results/runtime_g_offsets.json)
+        {
+            let zorya_dir = env::var("ZORYA_DIR")?;
+            let go_tool_dir = format!("{}/scripts/get-funct-arg-types", zorya_dir);
+            log!(
+                executor.state.logger,
+                "Extracting runtime.g offsets from DWARF..."
+            );
+            let abs_binary = fs::canonicalize(binary_path)
+                .unwrap_or_else(|_| Path::new(binary_path).to_path_buf());
+            let abs_signatures = fs::canonicalize(func_signatures_path)
+                .unwrap_or_else(|_| std::env::current_dir().unwrap().join(func_signatures_path));
+            let go_out = std::process::Command::new("go")
+                .arg("run")
+                .arg(".")
+                .arg(abs_binary.to_str().unwrap_or(binary_path))
+                .arg(abs_signatures.to_str().unwrap_or(func_signatures_path))
+                .arg("--extract-runtime-g")
+                .current_dir(&go_tool_dir)
+                .output();
+            match go_out {
+                Ok(o) if o.status.success() => {
+                    log!(
+                        executor.state.logger,
+                        "runtime.g offsets extracted successfully."
+                    );
+                }
+                Ok(o) => {
+                    log!(
+                        executor.state.logger,
+                        "Warning: runtime.g extraction failed: {}",
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                }
+                Err(e) => {
+                    log!(
+                        executor.state.logger,
+                        "Warning: Could not run Go tool for runtime.g extraction: {}",
+                        e
+                    );
+                }
+            }
+        }
+
+        // Step 2: Extract full function signatures using llvm-dwarfdump
         log!(
             executor.state.logger,
-            "Function signatures not found. Extracting from binary using llvm-dwarfdump..."
+            "Extracting function signatures from binary using llvm-dwarfdump..."
         );
-
-        // Use llvm-dwarfdump for all languages (C, C++, Go, Rust, etc.)
-        // It has better DWARF5 support than GNU binutils
         let llvm_script = format!(
             "{}/scripts/llvm_extract_function_signatures.py",
             env::var("ZORYA_DIR")?
@@ -300,50 +369,7 @@ pub fn load_go_function_args_map(
             executor.state.logger,
             "Successfully extracted function signatures"
         );
-    }
-
-    // Extract runtime.g struct offsets (always regenerate -- offsets are binary-specific)
-    {
-        let zorya_dir = env::var("ZORYA_DIR")?;
-        let go_tool_dir = format!("{}/scripts/get-funct-arg-types", zorya_dir);
-        log!(
-            executor.state.logger,
-            "Extracting runtime.g offsets from DWARF..."
-        );
-        let abs_binary =
-            fs::canonicalize(binary_path).unwrap_or_else(|_| Path::new(binary_path).to_path_buf());
-        let abs_signatures = fs::canonicalize(func_signatures_path)
-            .unwrap_or_else(|_| std::env::current_dir().unwrap().join(func_signatures_path));
-        let go_out = std::process::Command::new("go")
-            .arg("run")
-            .arg(".")
-            .arg(abs_binary.to_str().unwrap_or(binary_path))
-            .arg(abs_signatures.to_str().unwrap_or(func_signatures_path))
-            .arg("--extract-runtime-g")
-            .current_dir(&go_tool_dir)
-            .output();
-        match go_out {
-            Ok(o) if o.status.success() => {
-                log!(
-                    executor.state.logger,
-                    "runtime.g offsets extracted successfully."
-                );
-            }
-            Ok(o) => {
-                log!(
-                    executor.state.logger,
-                    "Warning: runtime.g extraction failed: {}",
-                    String::from_utf8_lossy(&o.stderr)
-                );
-            }
-            Err(e) => {
-                log!(
-                    executor.state.logger,
-                    "Warning: Could not run Go tool for runtime.g extraction: {}",
-                    e
-                );
-            }
-        }
+        crate::state::write_cache_hash(hash_file, bin_hash.as_deref());
     }
 
     log!(
