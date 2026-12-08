@@ -2796,6 +2796,40 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
                 64,
             )?;
         }
+        217 => {
+            // sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp, unsigned int count)
+            // Return 0 (EOF) so Go's os.(*File).Readdir completes cleanly on VFS directory fds.
+            drop(cpu_state_guard);
+            let fd = executor
+                .get_register_overlay_aware(0x38, 64) // RDI = fd
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let dirp = executor
+                .get_register_overlay_aware(0x30, 64) // RSI = dirp
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let count = executor
+                .get_register_overlay_aware(0x10, 64) // RDX = count
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+
+            log!(
+                executor.state.logger.clone(),
+                "Syscall type: sys_getdents64(fd={}, dirp=0x{:x}, count={}) -> 0 (EOF)",
+                fd,
+                dirp,
+                count
+            );
+            executor.set_register_overlay_aware(
+                0x0,
+                ConcolicVar::new_concrete_and_symbolic_int(
+                    0,
+                    BV::from_u64(executor.context, 0, 64),
+                    executor.context,
+                ),
+                64,
+            )?;
+        }
         _ => {
             // Invalid syscall (negative numbers from thread switches or unimplemented syscalls)
             let signed_rax = rax as i64;
