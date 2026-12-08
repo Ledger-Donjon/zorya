@@ -847,10 +847,11 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             name: "fmt.Sprintln",
             effect: SummaryEffect::AllocSlice,
         },
-        FunctionSummary {
-            name: "fmt.Errorf",
-            effect: SummaryEffect::ReturnZero,
-        },
+        // `fmt.Errorf` is intentionally NOT summarized: in Go it never returns
+        // nil, and summarizing it as `ReturnZero` produces a nil `error`
+        // interface, causing callers to skip `if err != nil` and dereference
+        // nil return values. Now that `sync.Pool`/`procPin` work, executing
+        // `fmt.Errorf` produces a real `error` interface with a valid itab.
         // ─── log I/O (side-effect only; reaches sync.Pool via log.getBuffer) ─
         // Standard library `log` functions use `sync.Pool` internally (same as
         // `fmt`), which panics on uninitialized per-P state in concolic mode.
@@ -933,6 +934,7 @@ mod tests {
         ));
         assert!(table.lookup("log.Fatalf").is_none());
         assert!(table.lookup("log.Panicf").is_none());
+        assert!(table.lookup("fmt.Errorf").is_none());
         assert!(matches!(
             table.lookup("runtime.entersyscall"),
             Some(SummaryEffect::Nop)
