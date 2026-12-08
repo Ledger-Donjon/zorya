@@ -2329,62 +2329,61 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
             // sys_openat : open file relative to a directory file descriptor
             log!(executor.state.logger.clone(), "Syscall type: sys_openat");
 
-            let pathname_ptr = {
-                // Lock the CPU state and retrieve the relevant register values
-                let mut cpu_state_guard = executor.state.cpu_state.lock().unwrap();
+            // int openat(int dirfd, const char *pathname, int flags, mode_t mode)
+            // Syscall arg registers: dirfd=RDI(0x38), pathname=RSI(0x30),
+            // flags=RDX(0x10), mode=R10(0x90). The outer `cpu_state_guard`
+            // is still held here; locking `cpu_state` again would deadlock.
+            let dirfd = cpu_state_guard
+                .get_register_by_offset(0x38, 64)
+                .ok_or("Failed to retrieve 'dirfd' from RDI.")?
+                .concrete
+                .to_u64() as i32;
+            let pathname_ptr = cpu_state_guard
+                .get_register_by_offset(0x30, 64)
+                .ok_or("Failed to retrieve 'pathname_ptr' from RSI.")?
+                .concrete
+                .to_u64();
+            let flags = cpu_state_guard
+                .get_register_by_offset(0x10, 64)
+                .ok_or("Failed to retrieve 'flags' from RDX.")?
+                .concrete
+                .to_u64() as i32;
+            let mode = cpu_state_guard
+                .get_register_by_offset(0x90, 64)
+                .ok_or("Failed to retrieve 'mode' from R10.")?
+                .concrete
+                .to_u64() as u32;
 
-                // 1. Retrieve 'pathname_ptr' from RDI (offset 0x30)
-                let pathname_ptr_var = cpu_state_guard
-                    .get_register_by_offset(0x30, 64)
-                    .ok_or("Failed to retrieve 'pathname_ptr' from RDI.")?;
-                let pathname_ptr = pathname_ptr_var.concrete.to_u64();
+            let pathname = executor
+                .state
+                .memory
+                .read_string(pathname_ptr)
+                .map_err(|e| format!("Failed to read pathname string: {}", e))?;
 
-                // 2. Retrieve 'flags' from RSI (offset 0x28)
-                let flags_var = cpu_state_guard
-                    .get_register_by_offset(0x28, 64)
-                    .ok_or("Failed to retrieve 'flags' from RSI.")?;
-                let flags = flags_var.concrete.to_u64() as i32;
-
-                // 3. Retrieve 'mode' from RDX (offset 0x20)
-                let mode_var = cpu_state_guard
-                    .get_register_by_offset(0x20, 64)
-                    .ok_or("Failed to retrieve 'mode' from RDX.")?;
-                let mode = mode_var.concrete.to_u64() as u32;
-
-                // 4. Read the pathname string from memory
-                let pathname = executor
-                    .state
-                    .memory
-                    .read_string(pathname_ptr)
-                    .map_err(|e| format!("Failed to read pathname string: {}", e))?;
-
-                // 5. Simulate opening the file via the virtual file system
-                let fd = {
-                    let mut vfs_guard = executor.state.vfs.write().unwrap(); // Acquire mutable lock
-                    vfs_guard.open(&pathname)
-                };
-
-                log!(
-                    executor.state.logger.clone(),
-                    "Opened file at path: '{}' with flags: {}, mode: {}, returned FD: {}",
-                    pathname,
-                    flags,
-                    mode,
-                    fd
-                );
-
-                // 6. Set the return value (FD) in the RAX register
-                let rax_memory_value = MemoryValue {
-                    concrete: fd as u64,
-                    symbolic: BV::from_u64(executor.context, fd as u64, 64),
-                    size: 64,
-                };
-                let rax_concolic_var = ConcolicVar::new_from_memory_value(&rax_memory_value);
-                cpu_state_guard
-                    .set_register_value_by_offset(0x0, rax_concolic_var, 64)
-                    .map_err(|e| format!("Failed to set RAX: {}", e))?;
-                pathname_ptr
+            let fd = {
+                let mut vfs_guard = executor.state.vfs.write().unwrap();
+                vfs_guard.open(&pathname)
             };
+
+            log!(
+                executor.state.logger.clone(),
+                "openat(dirfd={}, path='{}', flags=0x{:x}, mode=0o{:o}) -> fd {}",
+                dirfd,
+                pathname,
+                flags,
+                mode,
+                fd
+            );
+
+            let rax_memory_value = MemoryValue {
+                concrete: fd as u64,
+                symbolic: BV::from_u64(executor.context, fd as u64, 64),
+                size: 64,
+            };
+            let rax_concolic_var = ConcolicVar::new_from_memory_value(&rax_memory_value);
+            cpu_state_guard
+                .set_register_value_by_offset(0x0, rax_concolic_var, 64)
+                .map_err(|e| format!("Failed to set RAX: {}", e))?;
             drop(cpu_state_guard);
 
             // 7. Record the operation in concolic variables (now safe to mutably borrow executor.state)
@@ -2756,6 +2755,46 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
                 64,
             )?;
             // cpu_state_guard intentionally left dropped: this arm is terminal.
+        }
+        72 => {
+            // sys_fcntl(int fd, int cmd, long arg)
+            // Used by Go's os/internal/poll (e.g. F_GETFL, F_SETFL, F_GETFD, F_SETFD, F_SETLK).
+            drop(cpu_state_guard);
+            let fd = executor
+                .get_register_overlay_aware(0x38, 64) // RDI = fd
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let cmd = executor
+                .get_register_overlay_aware(0x30, 64) // RSI = cmd
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let arg = executor
+                .get_register_overlay_aware(0x10, 64) // RDX = arg
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+
+            let ret: u64 = match cmd {
+                0 | 1030 => arg.max(fd.saturating_add(1)), // F_DUPFD / F_DUPFD_CLOEXEC
+                1 => 1,                                    // F_GETFD -> FD_CLOEXEC
+                _ => 0,                                    // F_SETFD, F_GETFL, F_SETFL, F_SETLK, ...
+            };
+            log!(
+                executor.state.logger.clone(),
+                "Syscall type: sys_fcntl(fd={}, cmd={}, arg=0x{:x}) -> {}",
+                fd,
+                cmd,
+                arg,
+                ret
+            );
+            executor.set_register_overlay_aware(
+                0x0,
+                ConcolicVar::new_concrete_and_symbolic_int(
+                    ret,
+                    BV::from_u64(executor.context, ret, 64),
+                    executor.context,
+                ),
+                64,
+            )?;
         }
         _ => {
             // Invalid syscall (negative numbers from thread switches or unimplemented syscalls)
