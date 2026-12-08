@@ -2894,6 +2894,48 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
                 64,
             )?;
         }
+        258 => {
+            // sys_mkdirat(int dirfd, const char *pathname, mode_t mode)
+            // Model as succeeding (0) without mutating the host filesystem.
+            drop(cpu_state_guard);
+            let dirfd = executor
+                .get_register_overlay_aware(0x38, 64) // RDI = dirfd
+                .map(|v| v.concrete.to_u64() as i32)
+                .unwrap_or(libc::AT_FDCWD);
+            let pathname_ptr = executor
+                .get_register_overlay_aware(0x30, 64) // RSI = pathname
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let mode = executor
+                .get_register_overlay_aware(0x10, 64) // RDX = mode
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let pathname = if pathname_ptr != 0 {
+                executor
+                    .state
+                    .memory
+                    .read_string(pathname_ptr)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            log!(
+                executor.state.logger.clone(),
+                "Syscall type: sys_mkdirat(dirfd={}, path='{}', mode=0o{:o}) -> 0",
+                dirfd,
+                pathname,
+                mode
+            );
+            executor.set_register_overlay_aware(
+                0x0,
+                ConcolicVar::new_concrete_and_symbolic_int(
+                    0,
+                    BV::from_u64(executor.context, 0, 64),
+                    executor.context,
+                ),
+                64,
+            )?;
+        }
         262 => {
             // sys_newfstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags)
             drop(cpu_state_guard);
