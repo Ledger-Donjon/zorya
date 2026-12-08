@@ -251,6 +251,16 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             name: "runtime.chanrecv",
             effect: SummaryEffect::ChanRecv,
         },
+        // Non-blocking `select`: return `(chosen=0, recvOK=false)` without
+        // parking in `runtime.gopark` / `casgstatus`.
+        FunctionSummary {
+            name: "runtime.selectgo",
+            effect: SummaryEffect::ReturnZero,
+        },
+        FunctionSummary {
+            name: "runtime.gopark",
+            effect: SummaryEffect::Nop,
+        },
         // Go 1.25+ `testing/synctest` bubbles. Zorya never runs code inside a
         // bubble; answering "no" keeps `WaitGroup.Add` (and friends) off the
         // `synctest.Associate` / `fatal` paths whatever `g.bubble` holds.
