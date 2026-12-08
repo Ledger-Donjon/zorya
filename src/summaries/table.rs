@@ -28,6 +28,15 @@ pub enum SummaryEffect {
     /// Models: `runtime.rawbyteslice(size int) []byte`
     AllocSlice,
 
+    /// Grows a Go slice backing array and preserves its existing elements
+    /// (both concrete and symbolic bytes).
+    /// Models: `runtime.growslice(oldPtr unsafe.Pointer, newLen, oldCap, num int, et *_type) slice`
+    ///
+    /// Go 1.20+ ABI:
+    ///   Input:  RAX=oldPtr, RBX=newLen, RCX=oldCap, RDI=num, RSI=et (*abi.Type)
+    ///   Output: RAX=newPtr, RBX=newLen, RCX=newCap
+    GrowSlice,
+
     /// Converts a Go string to a `[]byte` by allocating a new buffer and
     /// copying the source string bytes (including symbolic values) into it.
     /// Models: `runtime.stringtoslicebyte(buf *[tmpBuf]byte, s string) []byte`
@@ -671,7 +680,7 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
         // ─── Slice / defer helpers ───────────────────────────────────────
         FunctionSummary {
             name: "runtime.growslice",
-            effect: SummaryEffect::AllocSlice,
+            effect: SummaryEffect::GrowSlice,
         },
         // Under goroutine scheduling the deferred closures are recorded at
         // `deferprocStack` / `deferproc` and called from `deferreturn` (see
@@ -766,6 +775,10 @@ mod tests {
         assert!(table.entry_count() > 0);
         assert!(table.lookup("runtime.mallocgc").is_some());
         assert!(table.lookup("runtime.makechan").is_some());
+        assert!(matches!(
+            table.lookup("runtime.growslice"),
+            Some(SummaryEffect::GrowSlice)
+        ));
         assert!(table.lookup("main.dispatch").is_none());
     }
 

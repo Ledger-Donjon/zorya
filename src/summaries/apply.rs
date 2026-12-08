@@ -109,6 +109,99 @@ pub fn apply<'ctx>(
             ApplyOutcome::Ok
         }
 
+        SummaryEffect::GrowSlice => {
+            // Go 1.20+ ABI for runtime.growslice(oldPtr, newLen, oldCap, num, et):
+            //   Input:  RAX=oldPtr, RBX=newLen, RCX=oldCap, RDI=num, RSI=et (*abi.Type)
+            //   Output: RAX=newPtr, RBX=newLen, RCX=newCap
+            // `et.Size_` is the first 8-byte field of internal/abi.Type.
+            let (old_ptr, new_len, old_cap, num, et_ptr) = {
+                let cpu_lock = cpu.lock().unwrap();
+                let old_ptr = cpu_lock
+                    .get_register_by_offset(0x0, 64) // RAX
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                let new_len = cpu_lock
+                    .get_register_by_offset(0x18, 64) // RBX
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                let old_cap = cpu_lock
+                    .get_register_by_offset(0x8, 64) // RCX
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                let num = cpu_lock
+                    .get_register_by_offset(0x38, 64) // RDI
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                let et_ptr = cpu_lock
+                    .get_register_by_offset(0x30, 64) // RSI
+                    .map(|v| v.concrete.to_u64())
+                    .unwrap_or(0);
+                (old_ptr, new_len, old_cap, num, et_ptr)
+            };
+
+            let elem_size: u64 = if et_ptr != 0 {
+                memory
+                    .read_memory(et_ptr, 8)
+                    .ok()
+                    .and_then(|(bytes, _)| bytes.try_into().ok().map(u64::from_le_bytes))
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+
+            const MAX_GROW_BYTES: u64 = 256 * 1024;
+            let old_len = new_len.saturating_sub(num);
+            let new_cap = if elem_size == 0 {
+                new_len
+            } else {
+                let max_elems = (MAX_GROW_BYTES / elem_size).max(1);
+                new_len
+                    .max(old_cap.saturating_mul(2))
+                    .max(1)
+                    .min(max_elems)
+            };
+
+            let total_bytes = new_cap
+                .saturating_mul(elem_size)
+                .clamp(16, MAX_GROW_BYTES);
+            let dst_ptr = *heap_ptr;
+            *heap_ptr += (total_bytes + 15) & !15;
+
+            let zeros = vec![0u8; total_bytes as usize];
+            let _ = memory.write_bytes(dst_ptr, &zeros);
+
+            // Preserve existing elements (both concrete and symbolic) from oldPtr.
+            if old_ptr != 0 && old_len > 0 && elem_size > 0 {
+                let copy_bytes = old_len.saturating_mul(elem_size).min(total_bytes) as usize;
+                if let Ok((concrete, symbolic)) = memory.read_memory(old_ptr, copy_bytes) {
+                    let _ = memory.write_memory(dst_ptr, &concrete, &symbolic);
+                }
+            }
+
+            let ptr_cv = ConcolicVar::new_concrete_and_symbolic_int(
+                dst_ptr,
+                BV::from_u64(z3_ctx, dst_ptr, 64),
+                z3_ctx,
+            );
+            let len_cv = ConcolicVar::new_concrete_and_symbolic_int(
+                new_len,
+                BV::from_u64(z3_ctx, new_len, 64),
+                z3_ctx,
+            );
+            let cap_cv = ConcolicVar::new_concrete_and_symbolic_int(
+                new_cap,
+                BV::from_u64(z3_ctx, new_cap, 64),
+                z3_ctx,
+            );
+            {
+                let mut cpu_lock = cpu.lock().unwrap();
+                let _ = cpu_lock.set_register_value_by_offset(0x0, ptr_cv, 64); // RAX = ptr
+                let _ = cpu_lock.set_register_value_by_offset(0x18, len_cv, 64); // RBX = len
+                let _ = cpu_lock.set_register_value_by_offset(0x8, cap_cv, 64); // RCX = cap
+            }
+            ApplyOutcome::Ok
+        }
+
         SummaryEffect::StringToSliceByte => {
             // Go ABI for stringtoslicebyte:
             //   Input:  RAX=buf (tmpBuf, ignored), BX=string.ptr, CX=string.len
@@ -269,7 +362,75 @@ pub fn clear_error_registers<'ctx>(
             let _ = cpu_lock.set_register_value_by_offset(0x8, zero2, 64); // CX = nil data
         }
         _ => {
-            // Nop, MakeChan, RoundUpSize, NewObject: don't touch error registers
+            // Nop, MakeChan, RoundUpSize, NewObject, GrowSlice: don't touch error registers
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::virtual_file_system::VirtualFileSystem;
+    use std::sync::RwLock;
+    use z3::Config;
+
+    #[test]
+    fn growslice_preserves_pointer_elements_and_uses_elem_size() {
+        let cfg = Config::new();
+        let ctx = Context::new(&cfg);
+        let cpu = Rc::new(Mutex::new(CpuState::new(&ctx)));
+        let vfs = Rc::new(RwLock::new(VirtualFileSystem::new()));
+        let memory = MemoryX86_64::new(&ctx, vfs).unwrap();
+
+        let base: u64 = 0x7000_0000_0000;
+        memory
+            .mmap(base, 64 * 1024, 0x3, 0x30, -1, 0)
+            .expect("mmap synthetic heap");
+
+        // Write fake abi.Type with Size_ = 8 (pointer slice []*T) at `et_ptr`.
+        let et_ptr = base;
+        memory.write_bytes(et_ptr, &8u64.to_le_bytes()).unwrap();
+
+        // Write an existing slice of 2 pointers at `old_ptr`.
+        let old_ptr = base + 0x100;
+        let elem0: u64 = 0xdead_beef_cafe_babe;
+        let elem1: u64 = 0x1122_3344_5566_7788;
+        let mut old_bytes = Vec::new();
+        old_bytes.extend_from_slice(&elem0.to_le_bytes());
+        old_bytes.extend_from_slice(&elem1.to_le_bytes());
+        memory.write_bytes(old_ptr, &old_bytes).unwrap();
+
+        // Set Go 1.20+ growslice(oldPtr, newLen=3, oldCap=2, num=1, et) registers.
+        {
+            let mut c = cpu.lock().unwrap();
+            let mk = |v: u64| ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx);
+            c.set_register_value_by_offset(0x0, mk(old_ptr), 64).unwrap(); // RAX = oldPtr
+            c.set_register_value_by_offset(0x18, mk(3), 64).unwrap();      // RBX = newLen
+            c.set_register_value_by_offset(0x8, mk(2), 64).unwrap();       // RCX = oldCap
+            c.set_register_value_by_offset(0x38, mk(1), 64).unwrap();      // RDI = num
+            c.set_register_value_by_offset(0x30, mk(et_ptr), 64).unwrap(); // RSI = et
+        }
+
+        let mut heap_ptr = base + 0x1000;
+        let outcome = apply(&SummaryEffect::GrowSlice, &ctx, &cpu, &memory, &mut heap_ptr);
+        assert!(matches!(outcome, ApplyOutcome::Ok));
+
+        let (new_ptr, new_len, new_cap) = {
+            let c = cpu.lock().unwrap();
+            (
+                c.get_register_by_offset(0x0, 64).unwrap().concrete.to_u64(),
+                c.get_register_by_offset(0x18, 64).unwrap().concrete.to_u64(),
+                c.get_register_by_offset(0x8, 64).unwrap().concrete.to_u64(),
+            )
+        };
+        assert_eq!(new_ptr, base + 0x1000);
+        assert_eq!(new_len, 3);
+        assert_eq!(new_cap, 4); // max(newLen=3, oldCap*2=4)
+
+        // Existing 2 elements must be preserved, 3rd slot zeroed.
+        let (copied, _) = memory.read_memory(new_ptr, 24).unwrap();
+        assert_eq!(u64::from_le_bytes(copied[0..8].try_into().unwrap()), elem0);
+        assert_eq!(u64::from_le_bytes(copied[8..16].try_into().unwrap()), elem1);
+        assert_eq!(u64::from_le_bytes(copied[16..24].try_into().unwrap()), 0);
     }
 }
