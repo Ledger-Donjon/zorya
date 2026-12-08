@@ -2833,6 +2833,33 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
                 64,
             )?;
         }
+        73 => {
+            // sys_flock(int fd, int operation)
+            drop(cpu_state_guard);
+            let fd = executor
+                .get_register_overlay_aware(0x38, 64) // RDI = fd
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let op = executor
+                .get_register_overlay_aware(0x30, 64) // RSI = operation
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            log!(
+                executor.state.logger.clone(),
+                "Syscall type: sys_flock(fd={}, op=0x{:x}) -> 0",
+                fd,
+                op
+            );
+            executor.set_register_overlay_aware(
+                0x0,
+                ConcolicVar::new_concrete_and_symbolic_int(
+                    0,
+                    BV::from_u64(executor.context, 0, 64),
+                    executor.context,
+                ),
+                64,
+            )?;
+        }
         217 => {
             // sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp, unsigned int count)
             // Return 0 (EOF) so Go's os.(*File).Readdir completes cleanly on VFS directory fds.
@@ -2862,6 +2889,84 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
                 ConcolicVar::new_concrete_and_symbolic_int(
                     0,
                     BV::from_u64(executor.context, 0, 64),
+                    executor.context,
+                ),
+                64,
+            )?;
+        }
+        262 => {
+            // sys_newfstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags)
+            drop(cpu_state_guard);
+            let dirfd = executor
+                .get_register_overlay_aware(0x38, 64) // RDI = dirfd
+                .map(|v| v.concrete.to_u64() as i32)
+                .unwrap_or(libc::AT_FDCWD);
+            let pathname_ptr = executor
+                .get_register_overlay_aware(0x30, 64) // RSI = pathname
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let statbuf_ptr = executor
+                .get_register_overlay_aware(0x10, 64) // RDX = statbuf
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let flags = executor
+                .get_register_overlay_aware(0x90, 64) // R10 = flags
+                .map(|v| v.concrete.to_u64() as i32)
+                .unwrap_or(0);
+
+            let pathname = if pathname_ptr != 0 {
+                executor
+                    .state
+                    .memory
+                    .read_string(pathname_ptr)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let ret: u64 = if let Ok(c_path) = std::ffi::CString::new(pathname.as_str()) {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+                        libc::lstat(c_path.as_ptr(), &mut st)
+                    } else {
+                        libc::stat(c_path.as_ptr(), &mut st)
+                    }
+                };
+                if rc == 0 {
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(
+                            (&st as *const libc::stat) as *const u8,
+                            std::mem::size_of::<libc::stat>(),
+                        )
+                    };
+                    if statbuf_ptr != 0 {
+                        let _ = executor.write_memory_overlay_aware(statbuf_ptr, bytes, None);
+                    }
+                    0
+                } else {
+                    let errno = std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::ENOENT);
+                    (-(errno as i64)) as u64
+                }
+            } else {
+                (-(libc::ENOENT as i64)) as u64
+            };
+
+            log!(
+                executor.state.logger.clone(),
+                "Syscall type: sys_newfstatat(dirfd={}, path='{}', flags=0x{:x}) -> {}",
+                dirfd,
+                pathname,
+                flags,
+                ret as i64
+            );
+            executor.set_register_overlay_aware(
+                0x0,
+                ConcolicVar::new_concrete_and_symbolic_int(
+                    ret,
+                    BV::from_u64(executor.context, ret, 64),
                     executor.context,
                 ),
                 64,
