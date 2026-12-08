@@ -345,21 +345,16 @@ pub static RUNTIME_SUMMARIES: Lazy<Vec<FunctionSummary>> = Lazy::new(|| {
             effect: SummaryEffect::ReturnZero,
         },
         FunctionSummary {
-            name: "indexbytebody",
-            effect: SummaryEffect::ReturnZero,
-        },
-        FunctionSummary {
             name: "runtime.slicebytetostring",
             effect: SummaryEffect::StringToSliceByte,
         },
-        FunctionSummary {
-            name: "runtime.concatstrings",
-            effect: SummaryEffect::AllocSlice,
-        },
-        FunctionSummary {
-            name: "runtime.rawstringtmp",
-            effect: SummaryEffect::AllocSlice,
-        },
+        // Note: `indexbytebody`, `runtime.concatstrings`, and
+        // `runtime.rawstringtmp` are intentionally NOT summarized:
+        // - `indexbytebody` returning 0 makes `syscall.ByteSliceFromString`
+        //   think every path contains a NUL byte at index 0 (`EINVAL`).
+        // - `concatstrings`/`rawstringtmp` with `AllocSlice` misread a pointer
+        //   register as length (4096 zero bytes), breaking `filepath.Clean`
+        //   and `os.MkdirAll`.
         // ─── Interface conversion (allocates for boxing) ────────────────
         FunctionSummary {
             name: "runtime.convT",
