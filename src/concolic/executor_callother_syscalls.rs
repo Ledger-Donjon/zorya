@@ -2756,6 +2756,43 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
             )?;
             // cpu_state_guard intentionally left dropped: this arm is terminal.
         }
+        16 => {
+            // sys_ioctl(int fd, unsigned long request, void *argp)
+            // Return -ENOTTY (-25) so terminal checks (TCGETS/TIOCGWINSZ in
+            // golang.org/x/term, go-isatty, etc.) cleanly treat fds as non-TTY
+            // without reading uninitialized termios/winsize structs.
+            drop(cpu_state_guard);
+            let fd = executor
+                .get_register_overlay_aware(0x38, 64) // RDI = fd
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let request = executor
+                .get_register_overlay_aware(0x30, 64) // RSI = request
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            let argp = executor
+                .get_register_overlay_aware(0x10, 64) // RDX = argp
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+
+            let ret = (-25i64) as u64; // -ENOTTY
+            log!(
+                executor.state.logger.clone(),
+                "Syscall type: sys_ioctl(fd={}, request=0x{:x}, argp=0x{:x}) -> -ENOTTY",
+                fd,
+                request,
+                argp
+            );
+            executor.set_register_overlay_aware(
+                0x0,
+                ConcolicVar::new_concrete_and_symbolic_int(
+                    ret,
+                    BV::from_u64(executor.context, ret, 64),
+                    executor.context,
+                ),
+                64,
+            )?;
+        }
         72 => {
             // sys_fcntl(int fd, int cmd, long arg)
             // Used by Go's os/internal/poll (e.g. F_GETFL, F_SETFL, F_GETFD, F_SETFD, F_SETLK).
