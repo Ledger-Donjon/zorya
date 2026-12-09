@@ -2860,6 +2860,29 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
                 64,
             )?;
         }
+        157 => {
+            // sys_prctl(int option, unsigned long arg2, ...)
+            // Used by Go 1.24+ runtime.setVMAName (PR_SET_VMA) and thread naming.
+            drop(cpu_state_guard);
+            let option = executor
+                .get_register_overlay_aware(0x38, 64) // RDI = option
+                .map(|v| v.concrete.to_u64())
+                .unwrap_or(0);
+            log!(
+                executor.state.logger.clone(),
+                "Syscall type: sys_prctl(option=0x{:x}) -> 0",
+                option
+            );
+            executor.set_register_overlay_aware(
+                0x0,
+                ConcolicVar::new_concrete_and_symbolic_int(
+                    0,
+                    BV::from_u64(executor.context, 0, 64),
+                    executor.context,
+                ),
+                64,
+            )?;
+        }
         217 => {
             // sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp, unsigned int count)
             // Return 0 (EOF) so Go's os.(*File).Readdir completes cleanly on VFS directory fds.
