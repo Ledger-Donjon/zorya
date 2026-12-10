@@ -77,11 +77,9 @@ pub fn cache_matches_binary(
     let Some(expected) = binary_hash else {
         return false;
     };
-    let all_present = artifact_paths.iter().all(|p| {
-        std::fs::metadata(p)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
-    });
+    let all_present = artifact_paths
+        .iter()
+        .all(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false));
     if !all_present {
         return false;
     }

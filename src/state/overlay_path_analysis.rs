@@ -202,8 +202,7 @@ pub fn analyze_untaken_path_with_overlay<'ctx>(
     // values (which satisfy ¬gate), so subsequent branches inside loops (such
     // as Ragel/lexer binary searches) can follow an impossible path and trip
     // false-positive bounds panics.
-    let concretize_outcome =
-        concretize_overlay_from_phi(executor, &overlay_entry_phi, rip_offset);
+    let concretize_outcome = concretize_overlay_from_phi(executor, &overlay_entry_phi, rip_offset);
 
     let result = match concretize_outcome {
         OverlayConcretizeOutcome::Unsat => {
@@ -231,8 +230,7 @@ pub fn analyze_untaken_path_with_overlay<'ctx>(
             // φ (main path ∧ gate) so a detector like TOCTOU can Z3-solve the concrete
             // inputs that drive a check it recorded here and remember them for
             // reporting once we are back on the real path.
-            let candidates_before =
-                crate::state::race_report::with_store(|s| s.candidates.len());
+            let candidates_before = crate::state::race_report::with_store(|s| s.candidates.len());
             executor.dispatch_overlay_end(&overlay_entry_phi);
             let branch_pc = saved_current_address.unwrap_or(0);
             if let Some(spawn_pc) = executor.go_sched.overlay_spawn_pc.take() {
@@ -1075,7 +1073,14 @@ fn concretize_overlay_from_phi<'ctx>(
                     Ok(r) => r,
                     Err(_) => return OverlayConcretizeOutcome::Skipped,
                 };
-                apply_model_to_overlay(overlay, &cpu, &regions, &model, executor.context, rip_offset)
+                apply_model_to_overlay(
+                    overlay,
+                    &cpu,
+                    &regions,
+                    &model,
+                    executor.context,
+                    rip_offset,
+                )
             };
             if regs > 0 || bytes > 0 {
                 log!(

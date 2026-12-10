@@ -752,8 +752,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     );
                     let abs_binary = std::fs::canonicalize(&binary_path)
                         .unwrap_or_else(|_| std::path::Path::new(&binary_path).to_path_buf());
-                    let abs_signatures =
-                        std::fs::canonicalize(func_signatures_path).unwrap_or_else(|_| {
+                    let abs_signatures = std::fs::canonicalize(func_signatures_path)
+                        .unwrap_or_else(|_| {
                             std::env::current_dir().unwrap().join(func_signatures_path)
                         });
                     let go_out = std::process::Command::new("go")

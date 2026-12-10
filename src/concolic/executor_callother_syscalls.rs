@@ -2813,7 +2813,7 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
             let ret: u64 = match cmd {
                 0 | 1030 => arg.max(fd.saturating_add(1)), // F_DUPFD / F_DUPFD_CLOEXEC
                 1 => 1,                                    // F_GETFD -> FD_CLOEXEC
-                _ => 0,                                    // F_SETFD, F_GETFL, F_SETFL, F_SETLK, ...
+                _ => 0, // F_SETFD, F_GETFL, F_SETFL, F_SETLK, ...
             };
             log!(
                 executor.state.logger.clone(),

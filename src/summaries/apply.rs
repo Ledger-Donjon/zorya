@@ -142,9 +142,7 @@ pub fn apply<'ctx>(
 
             const MAX_SLICE_BYTES: u64 = 256 * 1024;
             let elems = cap.max(len).max(1);
-            let total_bytes = elems
-                .saturating_mul(elem_size)
-                .clamp(16, MAX_SLICE_BYTES);
+            let total_bytes = elems.saturating_mul(elem_size).clamp(16, MAX_SLICE_BYTES);
             let dst_ptr = *heap_ptr;
             *heap_ptr += (total_bytes + 15) & !15;
 
@@ -205,19 +203,16 @@ pub fn apply<'ctx>(
 
             const MAX_GROW_BYTES: u64 = 256 * 1024;
             let old_len = new_len.saturating_sub(num);
-            let new_cap = if elem_size == 0 {
-                new_len
-            } else {
-                let max_elems = (MAX_GROW_BYTES / elem_size).max(1);
+            let new_cap = if let Some(max_elems) = MAX_GROW_BYTES.checked_div(elem_size) {
                 new_len
                     .max(old_cap.saturating_mul(2))
                     .max(1)
-                    .min(max_elems)
+                    .min(max_elems.max(1))
+            } else {
+                new_len
             };
 
-            let total_bytes = new_cap
-                .saturating_mul(elem_size)
-                .clamp(16, MAX_GROW_BYTES);
+            let total_bytes = new_cap.saturating_mul(elem_size).clamp(16, MAX_GROW_BYTES);
             let dst_ptr = *heap_ptr;
             *heap_ptr += (total_bytes + 15) & !15;
 
@@ -513,23 +508,36 @@ mod tests {
         // Set Go 1.20+ growslice(oldPtr, newLen=3, oldCap=2, num=1, et) registers.
         {
             let mut c = cpu.lock().unwrap();
-            let mk = |v: u64| ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx);
-            c.set_register_value_by_offset(0x0, mk(old_ptr), 64).unwrap(); // RAX = oldPtr
-            c.set_register_value_by_offset(0x18, mk(3), 64).unwrap();      // RBX = newLen
-            c.set_register_value_by_offset(0x8, mk(2), 64).unwrap();       // RCX = oldCap
-            c.set_register_value_by_offset(0x38, mk(1), 64).unwrap();      // RDI = num
-            c.set_register_value_by_offset(0x30, mk(et_ptr), 64).unwrap(); // RSI = et
+            let mk = |v: u64| {
+                ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx)
+            };
+            c.set_register_value_by_offset(0x0, mk(old_ptr), 64)
+                .unwrap(); // RAX = oldPtr
+            c.set_register_value_by_offset(0x18, mk(3), 64).unwrap(); // RBX = newLen
+            c.set_register_value_by_offset(0x8, mk(2), 64).unwrap(); // RCX = oldCap
+            c.set_register_value_by_offset(0x38, mk(1), 64).unwrap(); // RDI = num
+            c.set_register_value_by_offset(0x30, mk(et_ptr), 64)
+                .unwrap(); // RSI = et
         }
 
         let mut heap_ptr = base + 0x1000;
-        let outcome = apply(&SummaryEffect::GrowSlice, &ctx, &cpu, &memory, &mut heap_ptr);
+        let outcome = apply(
+            &SummaryEffect::GrowSlice,
+            &ctx,
+            &cpu,
+            &memory,
+            &mut heap_ptr,
+        );
         assert!(matches!(outcome, ApplyOutcome::Ok));
 
         let (new_ptr, new_len, new_cap) = {
             let c = cpu.lock().unwrap();
             (
                 c.get_register_by_offset(0x0, 64).unwrap().concrete.to_u64(),
-                c.get_register_by_offset(0x18, 64).unwrap().concrete.to_u64(),
+                c.get_register_by_offset(0x18, 64)
+                    .unwrap()
+                    .concrete
+                    .to_u64(),
                 c.get_register_by_offset(0x8, 64).unwrap().concrete.to_u64(),
             )
         };
@@ -559,9 +567,8 @@ mod tests {
         memory.write_bytes(base, path).unwrap();
         let out_ptr = base + 0x200;
 
-        let mk = |v: u64| {
-            ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx)
-        };
+        let mk =
+            |v: u64| ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx);
         let mut heap_ptr = base + 0x400;
 
         // 1) Search for NUL byte (0x00) -> not found (-1).
@@ -574,12 +581,15 @@ mod tests {
             c.set_register_value_by_offset(0x80, mk(out_ptr), 64)
                 .unwrap();
         }
-        apply(&SummaryEffect::IndexByteBody, &ctx, &cpu, &memory, &mut heap_ptr);
-        let (out_bytes, _) = memory.read_memory(out_ptr, 8).unwrap();
-        assert_eq!(
-            i64::from_le_bytes(out_bytes.try_into().unwrap()),
-            -1
+        apply(
+            &SummaryEffect::IndexByteBody,
+            &ctx,
+            &cpu,
+            &memory,
+            &mut heap_ptr,
         );
+        let (out_bytes, _) = memory.read_memory(out_ptr, 8).unwrap();
+        assert_eq!(i64::from_le_bytes(out_bytes.try_into().unwrap()), -1);
 
         // 2) Search for '.' -> index 22.
         {
@@ -587,12 +597,15 @@ mod tests {
             c.set_register_value_by_offset(0x0, mk(b'.' as u64), 64)
                 .unwrap();
         }
-        apply(&SummaryEffect::IndexByteBody, &ctx, &cpu, &memory, &mut heap_ptr);
-        let (out_bytes, _) = memory.read_memory(out_ptr, 8).unwrap();
-        assert_eq!(
-            i64::from_le_bytes(out_bytes.try_into().unwrap()),
-            22
+        apply(
+            &SummaryEffect::IndexByteBody,
+            &ctx,
+            &cpu,
+            &memory,
+            &mut heap_ptr,
         );
+        let (out_bytes, _) = memory.read_memory(out_ptr, 8).unwrap();
+        assert_eq!(i64::from_le_bytes(out_bytes.try_into().unwrap()), 22);
     }
 
     #[test]
@@ -610,24 +623,41 @@ mod tests {
         let et_ptr = base;
         memory.write_bytes(et_ptr, &16u64.to_le_bytes()).unwrap();
 
-        let mk = |v: u64| {
-            ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx)
-        };
+        let mk =
+            |v: u64| ConcolicVar::new_concrete_and_symbolic_int(v, BV::from_u64(&ctx, v, 64), &ctx);
         {
             let mut c = cpu.lock().unwrap();
             c.set_register_value_by_offset(0x0, mk(et_ptr), 64).unwrap(); // RAX = et
-            c.set_register_value_by_offset(0x18, mk(3), 64).unwrap();     // RBX = len
-            c.set_register_value_by_offset(0x8, mk(5), 64).unwrap();      // RCX = cap
+            c.set_register_value_by_offset(0x18, mk(3), 64).unwrap(); // RBX = len
+            c.set_register_value_by_offset(0x8, mk(5), 64).unwrap(); // RCX = cap
         }
 
         let mut heap_ptr = base + 0x1000;
-        apply(&SummaryEffect::MakeSlice, &ctx, &cpu, &memory, &mut heap_ptr);
+        apply(
+            &SummaryEffect::MakeSlice,
+            &ctx,
+            &cpu,
+            &memory,
+            &mut heap_ptr,
+        );
 
         // Allocated 5 * 16 = 80 bytes -> heap_ptr advanced by 80 (16-byte aligned).
         assert_eq!(heap_ptr, base + 0x1000 + 80);
         let c = cpu.lock().unwrap();
-        assert_eq!(c.get_register_by_offset(0x0, 64).unwrap().concrete.to_u64(), base + 0x1000);
-        assert_eq!(c.get_register_by_offset(0x18, 64).unwrap().concrete.to_u64(), 3);
-        assert_eq!(c.get_register_by_offset(0x8, 64).unwrap().concrete.to_u64(), 5);
+        assert_eq!(
+            c.get_register_by_offset(0x0, 64).unwrap().concrete.to_u64(),
+            base + 0x1000
+        );
+        assert_eq!(
+            c.get_register_by_offset(0x18, 64)
+                .unwrap()
+                .concrete
+                .to_u64(),
+            3
+        );
+        assert_eq!(
+            c.get_register_by_offset(0x8, 64).unwrap().concrete.to_u64(),
+            5
+        );
     }
 }
