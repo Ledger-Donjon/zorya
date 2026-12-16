@@ -275,7 +275,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             let binary = match binary {
-                Some(b) => b,
+                Some(b) => match fs::canonicalize(&b) {
+                    Ok(abs) => abs.to_string_lossy().into_owned(),
+                    Err(e) => {
+                        eprintln!("[--recursion-scan] cannot resolve binary '{}': {e}", b);
+                        std::process::exit(2);
+                    }
+                },
                 None => {
                     eprintln!("[--recursion-scan] no existing binary path found in arguments");
                     std::process::exit(2);

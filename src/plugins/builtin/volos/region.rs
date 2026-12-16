@@ -132,8 +132,84 @@ impl CellHistory {
                 latest
             }
             _ if self.accesses.len() >= MAX_CELL_HISTORY => {
-                self.dropped += 1;
-                return;
+                // Fair per-thread eviction: never allow one thread to fill the
+                // cell and silently discard later cross-thread accesses.
+                let mut per_thread: HashMap<u64, usize> = HashMap::new();
+                for v in &self.accesses {
+                    *per_thread.entry(v.thread_id).or_insert(0) += 1;
+                }
+                let new_tid = record.thread_id;
+                let new_tid_count = per_thread.get(&new_tid).copied().unwrap_or(0);
+                let (max_tid, max_count) = per_thread
+                    .iter()
+                    .max_by_key(|&(&tid, &cnt)| (cnt, tid))
+                    .map(|(&tid, &cnt)| (tid, cnt))
+                    .unwrap_or((new_tid, 0));
+
+                if max_tid != new_tid && max_count > new_tid_count && max_count > 1 {
+                    // Count writes vs non-writes for max_tid so we avoid evicting
+                    // its sole write or sole non-write if a redundant entry exists.
+                    let max_writes = self
+                        .accesses
+                        .iter()
+                        .filter(|v| v.thread_id == max_tid && v.access_type == AccessType::Write)
+                        .count();
+                    let max_non_writes = max_count - max_writes;
+                    let evict_idx = self
+                        .accesses
+                        .iter()
+                        .rposition(|v| {
+                            v.thread_id == max_tid
+                                && if v.access_type == AccessType::Write {
+                                    max_writes > 1
+                                } else {
+                                    max_non_writes > 1
+                                }
+                        })
+                        .or_else(|| {
+                            // max_count == 2 (1 non-write, 1 write): keep the write.
+                            self.accesses.iter().rposition(|v| {
+                                v.thread_id == max_tid && v.access_type != AccessType::Write
+                            })
+                        })
+                        .or_else(|| self.accesses.iter().rposition(|v| v.thread_id == max_tid));
+
+                    if let Some(evict_idx) = evict_idx {
+                        self.dropped += 1;
+                        self.accesses[evict_idx] = record;
+                        evict_idx
+                    } else {
+                        self.dropped += 1;
+                        return;
+                    }
+                } else if new_tid_count == 0 {
+                    // Every existing thread holds at most 1 entry; retain the
+                    // first access of a brand-new thread so it remains visible.
+                    self.accesses.push(record);
+                    self.accesses.len() - 1
+                } else if record.access_type == AccessType::Write
+                    && !self
+                        .accesses
+                        .iter()
+                        .any(|v| v.thread_id == new_tid && v.access_type == AccessType::Write)
+                {
+                    // Ensure a thread's first write is not masked by its own earlier reads.
+                    if let Some(evict_idx) = self
+                        .accesses
+                        .iter()
+                        .rposition(|v| v.thread_id == new_tid && v.access_type == AccessType::Read)
+                    {
+                        self.dropped += 1;
+                        self.accesses[evict_idx] = record;
+                        evict_idx
+                    } else {
+                        self.dropped += 1;
+                        return;
+                    }
+                } else {
+                    self.dropped += 1;
+                    return;
+                }
             }
             _ => {
                 self.accesses.push(record);
@@ -227,9 +303,27 @@ impl VolosRegion {
         }
     }
 
-    /// Distinct accesses dropped because a cell history was full.
+    /// Distinct accesses dropped or evicted because a cell history was full.
     pub fn dropped_accesses(&self) -> u64 {
         self.cells.values().map(|c| c.dropped).sum()
+    }
+
+    /// Number of cells that experienced at least one dropped/evicted access.
+    pub fn truncated_cell_count(&self) -> usize {
+        self.cells.values().filter(|c| c.dropped > 0).count()
+    }
+
+    /// Up to `limit` sorted addresses of cells with dropped/evicted accesses.
+    pub fn truncated_addresses(&self, limit: usize) -> Vec<u64> {
+        let mut addrs: Vec<u64> = self
+            .cells
+            .iter()
+            .filter(|(_, c)| c.dropped > 0)
+            .map(|(&addr, _)| addr)
+            .collect();
+        addrs.sort_unstable();
+        addrs.truncate(limit);
+        addrs
     }
 
     /// Race-check pass: for every cell with two or more accesses, find

@@ -144,28 +144,23 @@ pub fn analyze_untaken_path_with_overlay<'ctx>(
     );
 
     // Create overlay state
-    let overlay_state = match executor.state.cpu_state.lock() {
-        Ok(cpu) => match OverlayState::new(&cpu, rip_offset, untaken_address, executor.context) {
-            Ok(state) => state,
-            Err(e) => {
-                log!(
-                    executor.state.logger,
-                    ">>> ERROR: Failed to create overlay state: {}",
-                    e
-                );
-                return OverlayPathAnalysisResult::Error(format!(
-                    "Failed to create overlay state: {}",
-                    e
-                ));
-            }
-        },
+    let overlay_state = match OverlayState::new(
+        std::rc::Rc::clone(&executor.state.cpu_state),
+        rip_offset,
+        untaken_address,
+        executor.context,
+    ) {
+        Ok(state) => state,
         Err(e) => {
             log!(
                 executor.state.logger,
-                ">>> ERROR: Failed to lock CPU state: {}",
+                ">>> ERROR: Failed to create overlay state: {}",
                 e
             );
-            return OverlayPathAnalysisResult::Error(format!("Failed to lock CPU state: {}", e));
+            return OverlayPathAnalysisResult::Error(format!(
+                "Failed to create overlay state: {}",
+                e
+            ));
         }
     };
 
@@ -1150,7 +1145,10 @@ fn apply_model_to_overlay<'ctx>(
                 let new_byte = (new_val & 0xff) as u8;
                 if region.concrete_data.get(offset).copied() != Some(new_byte) {
                     let mem_overlay = overlay.get_or_create_memory_overlay(region);
-                    if mem_overlay.write_concrete_byte(offset, new_byte).is_ok() {
+                    if mem_overlay
+                        .write_concrete_byte(offset, new_byte, region)
+                        .is_ok()
+                    {
                         updated_bytes += 1;
                     }
                 }
@@ -1215,11 +1213,14 @@ mod tests {
         let model = solver.get_model().unwrap();
 
         let rip_offset = cpu.resolve_offset_from_register_name("RIP").unwrap();
-        let mut overlay = OverlayState::new(&cpu, rip_offset, 0xce6539, &ctx).unwrap();
+        let shared_cpu = Rc::new(std::sync::Mutex::new(cpu));
+        let mut overlay =
+            OverlayState::new(Rc::clone(&shared_cpu), rip_offset, 0xce6539, &ctx).unwrap();
 
         let (regs, bytes) = {
+            let cpu_guard = shared_cpu.lock().unwrap();
             let regions = memory.regions.read().unwrap();
-            apply_model_to_overlay(&mut overlay, &cpu, &regions, &model, &ctx, rip_offset)
+            apply_model_to_overlay(&mut overlay, &cpu_guard, &regions, &model, &ctx, rip_offset)
         };
         assert_eq!(regs, 1);
         assert_eq!(bytes, 1);
@@ -1250,11 +1251,124 @@ mod tests {
         );
         assert_eq!(regions[0].concrete_data[0], 0x74);
         assert_eq!(
-            cpu.get_register_by_offset(r8_offset, 64)
+            shared_cpu
+                .lock()
+                .unwrap()
+                .get_register_by_offset(r8_offset, 64)
                 .unwrap()
                 .concrete
                 .to_u64(),
             0x74
         );
+    }
+
+    #[test]
+    fn overlay_survives_base_region_reallocation_and_reordering() {
+        let cfg = Config::new();
+        let ctx = Context::new(&cfg);
+        let cpu = CpuState::new(&ctx);
+        let rip_offset = cpu.resolve_offset_from_register_name("RIP").unwrap();
+        let shared_cpu = Rc::new(std::sync::Mutex::new(cpu));
+        let vfs = Rc::new(RwLock::new(VirtualFileSystem::new()));
+        let memory = MemoryX86_64::new(&ctx, vfs).unwrap();
+
+        let target_base: u64 = 0x5000_0000_0000;
+        memory.mmap(target_base, 4096, 0x3, 0x30, -1, 0).unwrap();
+        memory
+            .write_memory(target_base, &[0x42u8, 0x99u8], &[None, None])
+            .unwrap();
+
+        let mut overlay =
+            OverlayState::new(Rc::clone(&shared_cpu), rip_offset, 0x1000, &ctx).unwrap();
+
+        // Touch the target region in the overlay before reallocating/re-sorting base regions.
+        memory
+            .with_region(target_base, 2, |region| {
+                let (bytes, _) = overlay.read_memory(target_base, 2, region).unwrap();
+                assert_eq!(bytes, vec![0x42, 0x99]);
+                overlay
+                    .write_memory(target_base, &[0xAAu8], None, region)
+                    .unwrap();
+            })
+            .unwrap();
+
+        // Add many regions at lower and higher addresses to force Vec reallocation + re-sorting.
+        for i in 0..32u64 {
+            let low = 0x1000_0000 + i * 0x10000;
+            memory.mmap(low, 4096, 0x3, 0x30, -1, 0).unwrap();
+            let high = 0x6000_0000_0000 + i * 0x10000;
+            memory.mmap(high, 4096, 0x3, 0x30, -1, 0).unwrap();
+        }
+
+        // Subsequent overlay reads, writes, and teardown must still see the exact target region.
+        memory
+            .with_region(target_base, 2, |region| {
+                let (bytes, _) = overlay.read_memory(target_base, 2, region).unwrap();
+                assert_eq!(bytes, vec![0xAA, 0x99]);
+                overlay
+                    .write_memory(target_base + 1, &[0xBBu8], None, region)
+                    .unwrap();
+                let (bytes2, _) = overlay.read_memory(target_base, 2, region).unwrap();
+                assert_eq!(bytes2, vec![0xAA, 0xBB]);
+            })
+            .unwrap();
+
+        let modified = overlay.get_modified_memory_regions();
+        assert_eq!(modified.len(), 1);
+        assert_eq!(modified[0].0, target_base);
+        assert_eq!(modified[0].1, target_base + 4096);
+    }
+
+    #[test]
+    fn overlay_mmap_and_ensure_region_do_not_mutate_base_memory() {
+        let cfg = Config::new();
+        let ctx = Context::new(&cfg);
+        let cpu = CpuState::new(&ctx);
+        let rip_offset = cpu.resolve_offset_from_register_name("RIP").unwrap();
+        let shared_cpu = Rc::new(std::sync::Mutex::new(cpu));
+        let vfs = Rc::new(RwLock::new(VirtualFileSystem::new()));
+        let memory = MemoryX86_64::new(&ctx, vfs).unwrap();
+
+        memory.mmap(0x4000_0000, 4096, 0x3, 0x30, -1, 0).unwrap();
+        let (len_before, ptr_before, starts_before): (usize, *const _, Vec<u64>) = {
+            let regions = memory.regions.read().unwrap();
+            (
+                regions.len(),
+                regions.as_ptr(),
+                regions.iter().map(|r| r.start_address).collect(),
+            )
+        };
+
+        let mut overlay =
+            OverlayState::new(Rc::clone(&shared_cpu), rip_offset, 0x1000, &ctx).unwrap();
+
+        // Emulate mmap and accept4 fallback inside the overlay.
+        let mapped = overlay
+            .mmap_in_overlay(&memory, 0, 4096, 0x3, 0x20, -1, 0)
+            .unwrap();
+        overlay
+            .write_overlay_region(mapped, &[0xDE, 0xAD], None)
+            .unwrap()
+            .unwrap();
+        let (read_back, _) = overlay.read_overlay_region(mapped, 2).unwrap();
+        assert_eq!(read_back, vec![0xDE, 0xAD]);
+
+        let rsa_ptr: u64 = 0x7fff_0000_1000;
+        overlay.ensure_overlay_region(rsa_ptr, 110, 0x3);
+        overlay
+            .write_overlay_region(rsa_ptr, &[1, 0], None)
+            .unwrap()
+            .unwrap();
+        let (rsa_bytes, _) = overlay.read_overlay_region(rsa_ptr, 2).unwrap();
+        assert_eq!(rsa_bytes, vec![1, 0]);
+
+        drop(overlay);
+
+        // Base memory regions must be completely unchanged in length, order, and buffer.
+        let regions = memory.regions.read().unwrap();
+        assert_eq!(regions.len(), len_before);
+        assert_eq!(regions.as_ptr(), ptr_before);
+        let starts_after: Vec<u64> = regions.iter().map(|r| r.start_address).collect();
+        assert_eq!(starts_after, starts_before);
     }
 }

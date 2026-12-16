@@ -905,6 +905,10 @@ impl<'ctx> Plugin<'ctx> for VolosPlugin<'ctx> {
             let score = |v: &Volos| 2 * self.is_map_record(v) as u8 + self.is_app_record(v) as u8;
             (std::cmp::Reverse(score(v1) + score(v2)), *addr)
         });
+        let dropped_accesses = self.region.dropped_accesses();
+        let truncated_cells = self.region.truncated_cell_count() as u64;
+        let truncated_addresses = self.region.truncated_addresses(16);
+
         race_report::with_store(|s| {
             s.detector_active = true;
             s.stats = DetectorStats {
@@ -920,20 +924,72 @@ impl<'ctx> Plugin<'ctx> for VolosPlugin<'ctx> {
                 app_lock_protected: pair_stats.app_lock_protected,
                 runtime_internal_filtered: runtime_filtered,
                 reported_pairs: pairs.len() as u64,
+                dropped_accesses,
+                truncated_cells,
+                truncated_addresses: truncated_addresses.clone(),
             };
         });
-        if pairs.is_empty() {
-            teprintln!(
-                "[VOLOS] No data races found ({} reads, {} writes, {} map operations, {} lock ops observed; {} conflicting pair(s): {} ordered by happens-before, {} lock-protected, {} inside the Go runtime)",
-                self.reads,
-                self.writes,
-                self.map_ops,
-                self.lock_acquires + self.lock_releases,
-                pair_stats.conflicting,
-                pair_stats.hb_ordered,
-                pair_stats.lock_protected,
-                runtime_filtered
+        if dropped_accesses > 0 {
+            let addr_preview: Vec<String> = truncated_addresses
+                .iter()
+                .map(|a| format!("0x{a:x}"))
+                .collect();
+            let mut trunc_finding = Finding::new(
+                "volos",
+                "history-truncated",
+                Severity::Warning,
+                ctx.current_pc,
+                format!(
+                    "Volos per-cell access history truncated ({} access(es) dropped across {} cell(s))",
+                    dropped_accesses, truncated_cells
+                ),
+            )
+            .with_detail(
+                "Some distinct memory accesses exceeded MAX_CELL_HISTORY and were dropped/evicted; \
+                 absence of reported races cannot be certified as clean."
+                    .to_string(),
             );
+            if !addr_preview.is_empty() {
+                trunc_finding = trunc_finding.with_detail(format!(
+                    "Truncated address sample: {}",
+                    addr_preview.join(", ")
+                ));
+            }
+            ctx.findings.borrow_mut().push(trunc_finding);
+        }
+        if pairs.is_empty() {
+            if dropped_accesses > 0 {
+                let addr_preview: Vec<String> = truncated_addresses
+                    .iter()
+                    .map(|a| format!("0x{a:x}"))
+                    .collect();
+                teprintln!(
+                    "[VOLOS] WARNING: History truncated — {} access(es) dropped across {} cell(s) [{}]; no data races reported, but run cannot be certified clean ({} reads, {} writes, {} map operations, {} lock ops observed; {} conflicting pair(s): {} ordered by happens-before, {} lock-protected, {} inside the Go runtime)",
+                    dropped_accesses,
+                    truncated_cells,
+                    addr_preview.join(", "),
+                    self.reads,
+                    self.writes,
+                    self.map_ops,
+                    self.lock_acquires + self.lock_releases,
+                    pair_stats.conflicting,
+                    pair_stats.hb_ordered,
+                    pair_stats.lock_protected,
+                    runtime_filtered
+                );
+            } else {
+                teprintln!(
+                    "[VOLOS] No data races found ({} reads, {} writes, {} map operations, {} lock ops observed; {} conflicting pair(s): {} ordered by happens-before, {} lock-protected, {} inside the Go runtime)",
+                    self.reads,
+                    self.writes,
+                    self.map_ops,
+                    self.lock_acquires + self.lock_releases,
+                    pair_stats.conflicting,
+                    pair_stats.hb_ordered,
+                    pair_stats.lock_protected,
+                    runtime_filtered
+                );
+            }
             return;
         }
         let pairs_count = pairs.len();
@@ -1986,6 +2042,98 @@ mod tests {
         assert!(
             f.iter().any(|x| x.rule == "data-race-inconsistent-locking"),
             "expected inconsistent-locking finding, got {:?}",
+            f
+        );
+    }
+
+    #[test]
+    fn cell_history_cap_does_not_suppress_cross_thread_race() {
+        let ctx = fresh_ctx();
+        let findings = RefCell::new(Vec::new());
+
+        let mut bus: EventBus<'_> = EventBus::new();
+        bus.add(Box::new(VolosPlugin::new()));
+
+        let ectx = mk_ctx(&ctx, &findings);
+        let bytes = vec![0u8; 8];
+        let sym: Vec<Option<Rc<BV<'_>>>> = vec![None; 8];
+
+        // Thread 1 fills the cell past MAX_CELL_HISTORY from distinct PCs.
+        for i in 0..300u64 {
+            bus.dispatch(
+                &Event::MemWrite {
+                    addr: 0x9000,
+                    size: 64,
+                    concrete: &bytes,
+                    symbolic: &sym,
+                    pc: 0x1000 + i * 4,
+                    tid: 1,
+                },
+                &ectx,
+            );
+        }
+
+        // Thread 2 then makes a conflicting, unordered, unprotected write.
+        bus.dispatch(
+            &Event::MemWrite {
+                addr: 0x9000,
+                size: 64,
+                concrete: &bytes,
+                symbolic: &sym,
+                pc: 0x9000,
+                tid: 2,
+            },
+            &ectx,
+        );
+
+        bus.run_finish(&ectx);
+
+        let f = findings.borrow();
+        assert!(
+            f.iter().any(|x| x.rule == "data-race-unprotected"),
+            "expected data-race-unprotected finding even after >MAX_CELL_HISTORY accesses by tid=1, got {:?}",
+            f
+        );
+        assert!(
+            f.iter().any(|x| x.rule == "history-truncated"),
+            "expected history-truncated warning when accesses were dropped, got {:?}",
+            f
+        );
+    }
+
+    #[test]
+    fn volos_truncation_without_race_emits_warning_finding() {
+        let ctx = fresh_ctx();
+        let findings = RefCell::new(Vec::new());
+
+        let mut bus: EventBus<'_> = EventBus::new();
+        bus.add(Box::new(VolosPlugin::new()));
+
+        let ectx = mk_ctx(&ctx, &findings);
+        let bytes = vec![0u8; 8];
+        let sym: Vec<Option<Rc<BV<'_>>>> = vec![None; 8];
+
+        // Single thread exceeds MAX_CELL_HISTORY: no race, but history is truncated.
+        for i in 0..270u64 {
+            bus.dispatch(
+                &Event::MemRead {
+                    addr: 0xA000,
+                    size: 64,
+                    concrete: &bytes,
+                    symbolic: &sym,
+                    pc: 0x2000 + i * 4,
+                    tid: 1,
+                },
+                &ectx,
+            );
+        }
+
+        bus.run_finish(&ectx);
+
+        let f = findings.borrow();
+        assert!(
+            f.iter().any(|x| x.rule == "history-truncated"),
+            "expected history-truncated warning finding, got {:?}",
             f
         );
     }

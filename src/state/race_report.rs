@@ -116,6 +116,12 @@ pub struct DetectorStats {
     /// Pairs dropped because both sides execute Go runtime internals.
     pub runtime_internal_filtered: u64,
     pub reported_pairs: u64,
+    /// Distinct accesses dropped/evicted because per-cell history hit `MAX_CELL_HISTORY`.
+    pub dropped_accesses: u64,
+    /// Number of memory cells whose access history was truncated.
+    pub truncated_cells: u64,
+    /// Sample of addresses (up to 16) whose access history was truncated.
+    pub truncated_addresses: Vec<u64>,
 }
 
 /// A goroutine the scheduler created.
@@ -1037,6 +1043,16 @@ fn no_race_status(st: &RaceStore) -> (&'static str, String) {
             ),
         );
     }
+    if s.dropped_accesses > 0 {
+        return (
+            "history_truncated",
+            format!(
+                "incomplete: {} access(es) dropped across {} cell(s) due to per-cell history cap; \
+                 cannot certify no_race",
+                s.dropped_accesses, s.truncated_cells
+            ),
+        );
+    }
     (
         "no_race",
         format!(
@@ -1271,6 +1287,9 @@ fn build_summary(st: &RaceStore, termination: Option<Value>) -> Value {
             "application_lock_protected": st.stats.app_lock_protected,
             "runtime_internal_filtered": st.stats.runtime_internal_filtered,
             "reported_pairs": st.stats.reported_pairs,
+            "dropped_accesses": st.stats.dropped_accesses,
+            "truncated_cells": st.stats.truncated_cells,
+            "truncated_addresses": st.stats.truncated_addresses.iter().map(|a| format!("0x{a:x}")).collect::<Vec<_>>(),
         },
         "run": termination,
     })
@@ -1570,6 +1589,9 @@ mod tests {
         st.goroutines[1].end = Some("returned".into());
         st.stats.app_conflicting_pairs = 0;
         assert_eq!(no_race_status(&st).0, "no_race");
+        st.stats.dropped_accesses = 5;
+        st.stats.truncated_cells = 1;
+        assert_eq!(no_race_status(&st).0, "history_truncated");
     }
 
     #[test]

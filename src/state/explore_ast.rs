@@ -30,8 +30,20 @@ pub fn explore_ast_for_panic(
         target_addr
     );
 
+    let script_path = match crate::state::resolve_zorya_script("explore_ast_panic.py") {
+        Ok(p) => p,
+        Err(e) => {
+            log!(
+                executor.state.logger,
+                "Failed to resolve explore_ast_panic.py: {}",
+                e
+            );
+            return "AST_ERROR".to_string();
+        }
+    };
+
     let output = Command::new("python3")
-        .arg("scripts/explore_ast_panic.py")
+        .arg(&script_path)
         .arg(binary_path)
         .arg(format!("{:#x}", target_addr))
         .arg(MAX_AST_DEPTH.to_string())

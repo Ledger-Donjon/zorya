@@ -338,14 +338,43 @@ impl<'ctx> MemoryX86_64<'ctx> {
             .map(|region| (region.start_address, region.end_address))
     }
 
-    /// Gets a raw pointer to a memory region by start address (unsafe, used for overlay)
-    /// SAFETY: Caller must ensure the region pointer is not used after regions are modified
-    pub fn get_region_ptr(&self, start_address: u64) -> Option<*const MemoryRegion<'ctx>> {
+    /// Runs `f` with a shared reference to the memory region containing
+    /// `[address, address + size)` while holding the regions read lock.
+    /// This guarantees the region reference cannot outlive the lock or be
+    /// invalidated by concurrent reallocations/re-sorting.
+    pub fn with_region<R, F>(&self, address: u64, size: usize, f: F) -> Option<R>
+    where
+        F: FnOnce(&MemoryRegion<'ctx>) -> R,
+    {
         let regions = self.regions.read().unwrap();
         regions
             .iter()
-            .find(|region| region.start_address == start_address)
-            .map(|region| region as *const MemoryRegion<'ctx>)
+            .find(|region| region.contains(address, size))
+            .map(f)
+    }
+
+    /// Reads bytes from an open VFS file descriptor at `offset` into `buf`
+    /// without mutating memory regions (used by overlay-local `mmap`).
+    pub fn read_vfs_into(
+        &self,
+        fd: i32,
+        offset: usize,
+        buf: &mut [u8],
+    ) -> Result<usize, MemoryError> {
+        if fd < 0 {
+            return Err(MemoryError::InvalidFileDescriptor);
+        }
+        let vfs = self.vfs.read().unwrap();
+        let file = vfs
+            .get_file(fd as u32)
+            .ok_or(MemoryError::InvalidFileDescriptor)?;
+        let mut file_guard = file.lock().unwrap();
+        file_guard.seek(SeekFrom::Start(offset as u64))?;
+        let bytes_read = file_guard.read(buf)?;
+        if bytes_read < buf.len() {
+            buf[bytes_read..].fill(0);
+        }
+        Ok(bytes_read)
     }
 
     /// Reads a sequence of bytes from memory (concrete data only).

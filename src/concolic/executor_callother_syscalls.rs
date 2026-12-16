@@ -463,12 +463,27 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
                 fd,
                 offset
             );
-            // Handle mmap logic
-            let result_addr = executor
-                .state
-                .memory
-                .mmap(addr, length, prot, flags, fd, offset)
-                .map_err(|e| e.to_string())?;
+            // Handle mmap logic: in overlay mode, allocate in overlay-local
+            // storage so base `memory.regions` is never mutated or reallocated.
+            let result_addr = if let Some(ref mut overlay) = executor.overlay_state {
+                overlay
+                    .mmap_in_overlay(
+                        &executor.state.memory,
+                        addr,
+                        length,
+                        prot,
+                        flags,
+                        fd,
+                        offset,
+                    )
+                    .map_err(|e| e.to_string())?
+            } else {
+                executor
+                    .state
+                    .memory
+                    .mmap(addr, length, prot, flags, fd, offset)
+                    .map_err(|e| e.to_string())?
+            };
 
             log!(executor.state.logger.clone(), "Mapped memory at addr: 0x{:x}, length: {}, prot: {}, flags: {}, fd: {}, offset: {}", result_addr, length, prot, flags, fd, offset);
 
@@ -2565,7 +2580,34 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
                 sockaddr_buf[1] = 0; // high byte
                 let fake_path = b"/tmp/peer\0";
                 sockaddr_buf[2..2 + fake_path.len()].copy_from_slice(fake_path);
-                if let Err(e) = executor.state.memory.write_bytes(rsa_ptr, &sockaddr_buf) {
+                if let Some(ref mut overlay) = executor.overlay_state {
+                    let wrote = overlay
+                        .write_overlay_region(rsa_ptr, &sockaddr_buf, None)
+                        .or_else(|| {
+                            executor.state.memory.with_region(
+                                rsa_ptr,
+                                sockaddr_buf.len(),
+                                |region| overlay.write_memory(rsa_ptr, &sockaddr_buf, None, region),
+                            )
+                        });
+                    if wrote.is_none() {
+                        overlay.ensure_overlay_region(rsa_ptr, 110, 0x3);
+                        overlay
+                            .write_overlay_region(rsa_ptr, &sockaddr_buf, None)
+                            .transpose()
+                            .map_err(|e| {
+                                format!(
+                                    "accept4: overlay write to rsa 0x{:x} failed: {}",
+                                    rsa_ptr, e
+                                )
+                            })?;
+                    } else if let Some(Err(e)) = wrote {
+                        return Err(format!(
+                            "accept4: overlay write to rsa 0x{:x} failed: {}",
+                            rsa_ptr, e
+                        ));
+                    }
+                } else if let Err(e) = executor.state.memory.write_bytes(rsa_ptr, &sockaddr_buf) {
                     log!(
                         executor.state.logger.clone(),
                         "[WARN] accept4: write_bytes to rsa_ptr 0x{:x} failed ({:?}), creating region",
@@ -2596,7 +2638,36 @@ pub fn handle_syscall(executor: &mut ConcolicExecutor) -> Result<(), String> {
             // Write addrlen = 110 (sizeof sockaddr_un)
             if addrlen_ptr != 0 {
                 let addrlen_bytes = 110u32.to_le_bytes();
-                if let Err(e) = executor
+                if let Some(ref mut overlay) = executor.overlay_state {
+                    let wrote = overlay
+                        .write_overlay_region(addrlen_ptr, &addrlen_bytes, None)
+                        .or_else(|| {
+                            executor.state.memory.with_region(
+                                addrlen_ptr,
+                                addrlen_bytes.len(),
+                                |region| {
+                                    overlay.write_memory(addrlen_ptr, &addrlen_bytes, None, region)
+                                },
+                            )
+                        });
+                    if wrote.is_none() {
+                        overlay.ensure_overlay_region(addrlen_ptr, 4, 0x3);
+                        overlay
+                            .write_overlay_region(addrlen_ptr, &addrlen_bytes, None)
+                            .transpose()
+                            .map_err(|e| {
+                                format!(
+                                    "accept4: overlay write to addrlen 0x{:x} failed: {}",
+                                    addrlen_ptr, e
+                                )
+                            })?;
+                    } else if let Some(Err(e)) = wrote {
+                        return Err(format!(
+                            "accept4: overlay write to addrlen 0x{:x} failed: {}",
+                            addrlen_ptr, e
+                        ));
+                    }
+                } else if let Err(e) = executor
                     .state
                     .memory
                     .write_bytes(addrlen_ptr, &addrlen_bytes)

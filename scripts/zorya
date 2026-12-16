@@ -39,6 +39,7 @@ is_valid_zorya_root() {
 
 resolve_zorya_dir() {
   if is_valid_zorya_root "${ZORYA_DIR:-}"; then
+    export ZORYA_DIR
     return 0
   fi
 
@@ -79,12 +80,20 @@ unset _ZORYA_EMBED
 # Short-circuit straight to the engine's --recursion-scan early-exit mode.
 for _a in "$@"; do
   if [[ "$_a" == "--recursion-scan" ]]; then
+    _abs_args=()
+    for _arg in "$@"; do
+      if [[ -f "$_arg" && "$_arg" != /* ]]; then
+        _abs_args+=("$(cd "$(dirname "$_arg")" && pwd)/$(basename "$_arg")")
+      else
+        _abs_args+=("$_arg")
+      fi
+    done
+    cd "$ZORYA_DIR" || exit 1
     ZBIN="$ZORYA_DIR/target/release/zorya"
     if [[ -x "$ZBIN" ]]; then
-      exec "$ZBIN" "$@"
+      exec "$ZBIN" "${_abs_args[@]}"
     fi
-    cd "$ZORYA_DIR" || exit 1
-    exec cargo run --release -- "$@"
+    exec cargo run --release -- "${_abs_args[@]}"
   fi
 done
 
@@ -412,9 +421,9 @@ if [[ "$RECURSION_SCAN" == "true" ]]; then
     echo "ERROR: --analysis recursion is a static call-graph scan without a concolic run; run it on its own."
     exit 1
   fi
+  cd "$ZORYA_DIR" || exit 1
   ZBIN="$ZORYA_DIR/target/release/zorya"
   [[ -x "$ZBIN" ]] && exec "$ZBIN" --recursion-scan "$BIN_PATH"
-  cd "$ZORYA_DIR" || exit 1
   exec cargo run --release -- --recursion-scan "$BIN_PATH"
 fi
 

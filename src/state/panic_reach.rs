@@ -57,10 +57,11 @@ pub fn precompute_panic_reach(
 
     if need_run {
         let _ = fs::remove_file(out_hash_file);
+        let script_path = crate::state::resolve_zorya_script("precompute_panic_reach.py")?;
         // Stream subprocess output line-by-line so it appears in both the
         // terminal and execution_trace.txt via tprintln!.
         let mut child = Command::new("python3")
-            .arg("scripts/precompute_panic_reach.py")
+            .arg(&script_path)
             .arg(binary_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

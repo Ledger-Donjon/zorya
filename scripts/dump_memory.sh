@@ -214,7 +214,46 @@ capture_native() {
 # into the GDB info-proc-mappings format so the rest of the pipeline is
 # unchanged (parse_and_generate.py, execute_commands.py, dump_threads.py).
 capture_qemu_user() {
-    local port="${ZORYA_GDBSTUB_PORT:-12345}"
+    if [ -n "${ZORYA_GDBSTUB_PORT:-}" ]; then
+        echo "ERROR: ZORYA_GDBSTUB_PORT (TCP gdbstub) is disabled because qemu-user binds"
+        echo "       TCP ports on all interfaces without authentication. Leave unset to use"
+        echo "       a private Unix-domain socket, or set ZORYA_GDBSTUB_SOCKET to a path"
+        echo "       inside an owner-only (0700) directory."
+        exit 1
+    fi
+
+    local sock_dir=""
+    local sock=""
+    if [ -n "${ZORYA_GDBSTUB_SOCKET:-}" ]; then
+        sock="$ZORYA_GDBSTUB_SOCKET"
+        if [ -e "$sock" ] || [ -L "$sock" ]; then
+            echo "ERROR: ZORYA_GDBSTUB_SOCKET already exists: $sock (refusing to connect to pre-existing endpoint)."
+            exit 1
+        fi
+        local sock_parent
+        sock_parent="$(dirname "$sock")"
+        if [ ! -d "$sock_parent" ] || [ -L "$sock_parent" ] || [ ! -O "$sock_parent" ]; then
+            echo "ERROR: parent directory of ZORYA_GDBSTUB_SOCKET must exist, not be a symlink, and be owned by the current user: $sock_parent"
+            exit 1
+        fi
+        local parent_perm
+        parent_perm="$(stat -c '%a' "$sock_parent" 2>/dev/null || echo 777)"
+        if [ $(( 8#$parent_perm & 8#077 )) -ne 0 ]; then
+            echo "ERROR: parent directory of ZORYA_GDBSTUB_SOCKET must not be accessible by group/others (got mode $parent_perm): $sock_parent"
+            exit 1
+        fi
+    else
+        sock_dir="$(mktemp -d "${TMPDIR:-/tmp}/zorya-gdbstub.XXXXXX")" || {
+            echo "ERROR: failed to create private directory for qemu-user gdbstub socket."
+            exit 1
+        }
+        chmod 700 "$sock_dir" || {
+            rm -rf "$sock_dir"
+            exit 1
+        }
+        sock="$sock_dir/gdb.sock"
+    fi
+
     local guest_maps="$RESULTS_DIR/initialization_data/guest_self_maps.txt"
     local convert="$SCRIPTS_DUMP/procmaps_to_mapping.py"
     # Keep the target's own stdout/stderr and GDB's session log in SEPARATE
@@ -225,6 +264,23 @@ capture_qemu_user() {
     local qgdb_log="$RESULTS_DIR/initialization_data/gdb_qemu_log.txt"
     : > "$qemu_log"
     : > "$qgdb_log"
+    local qemu_pid=""
+    cleanup_qemu_stub() {
+        if [ -n "$qemu_pid" ]; then
+            kill "$qemu_pid" 2>/dev/null || true
+            kill -9 "$qemu_pid" 2>/dev/null || true
+            wait "$qemu_pid" 2>/dev/null || true
+            qemu_pid=""
+        fi
+        if [ -n "$sock_dir" ]; then
+            rm -rf "$sock_dir"
+            sock_dir=""
+        elif [ -n "$sock" ]; then
+            rm -f "$sock"
+        fi
+    }
+    trap cleanup_qemu_stub EXIT INT TERM
+
     local qemu_bin
     qemu_bin="$(command -v qemu-x86_64-static || command -v qemu-x86_64)"
     if [ -z "$qemu_bin" ]; then
@@ -256,29 +312,44 @@ capture_qemu_user() {
         exit 1
     fi
 
-    echo "Launching target under qemu-user gdbstub: $qemu_bin -g $port"
-    "$qemu_bin" -g "$port" "$BIN_PATH" "${TARGET_ARGS[@]}" > "$qemu_log" 2>&1 &
-    local qemu_pid=$!
+    # Final pre-launch check: fail closed if the socket path appeared before qemu started.
+    if [ -e "$sock" ] || [ -L "$sock" ]; then
+        echo "ERROR: gdbstub socket path already exists before launch: $sock"
+        exit 1
+    fi
 
-    # Wait for the gdbstub to be LISTENING. Probe the LISTEN state WITHOUT
-    # opening a connection (via ss): qemu-user's stub waits for exactly one
-    # debugger connection, so a connect-probe would consume it and let the
-    # program run to completion before GDB ever attaches. Do not rely on the
-    # launcher pid either: some exec wrappers / sandboxes reparent qemu.
+    echo "Launching target under qemu-user gdbstub: $qemu_bin -g $sock"
+    "$qemu_bin" -g "$sock" "$BIN_PATH" "${TARGET_ARGS[@]}" > "$qemu_log" 2>&1 &
+    qemu_pid=$!
+
+    # Wait for the launched qemu process to create and bind our private Unix
+    # socket. Do not open a client connection to probe it (qemu-user accepts
+    # only one debugger connection), and abort immediately if qemu exits.
     local waited=0
-    if command -v ss >/dev/null 2>&1; then
-        until ss -ltnH 2>/dev/null | grep -qE "[:.]${port}\b"; do
-            sleep 0.2
-            waited=$((waited + 1))
-            if [ $waited -ge 50 ]; then
-                echo "ERROR: qemu-user gdbstub did not start listening on port $port within ~10s. See $qemu_log."
-                kill "$qemu_pid" 2>/dev/null
-                exit 1
+    local ready=false
+    while [ $waited -lt 100 ]; do
+        if ! kill -0 "$qemu_pid" 2>/dev/null; then
+            echo "ERROR: qemu-user exited before creating gdbstub socket $sock. See $qemu_log."
+            exit 1
+        fi
+        if [ -S "$sock" ] && [ ! -L "$sock" ] && [ -O "$sock" ]; then
+            if command -v ss >/dev/null 2>&1; then
+                if ss -lxH 2>/dev/null | grep -Fq "$sock"; then
+                    ready=true
+                    break
+                fi
+            else
+                sleep 0.1
+                ready=true
+                break
             fi
-        done
-    else
-        # No ss available: fall back to a conservative fixed delay.
-        sleep 2
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    if [ "$ready" != true ]; then
+        echo "ERROR: qemu-user gdbstub did not start listening on $sock within ~10s. See $qemu_log."
+        exit 1
     fi
 
     echo "Connecting GDB to the gdbstub and capturing registers, maps, memory and threads..."
@@ -294,7 +365,7 @@ capture_qemu_user() {
         -ex "set sysroot /" \
         -ex "file $BIN_PATH" \
         -ex "set architecture i386:x86-64" \
-        -ex "target remote 127.0.0.1:$port" \
+        -ex "target remote $sock" \
         -ex "echo \nZORYA_ENTRY_BEGIN\n" \
         -ex "info registers rip rsp" \
         -ex "echo ZORYA_ENTRY_END\n" \
@@ -314,8 +385,8 @@ capture_qemu_user() {
         -ex "quit" > "$qgdb_log" 2>&1
     local gdb_exit=$?
 
-    kill "$qemu_pid" 2>/dev/null
-    wait "$qemu_pid" 2>/dev/null
+    cleanup_qemu_stub
+    trap - EXIT INT TERM
 
     # Fold the qemu-user session logs into the shared GDB_LOG so the rest of
     # the script (and the user) still has a single place to look.

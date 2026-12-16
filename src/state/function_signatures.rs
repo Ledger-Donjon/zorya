@@ -135,8 +135,12 @@ pub fn precompute_function_signatures_via_ghidra(
 
     let project_path = "results/ghidra-project";
     let project_name = "ghidra-project";
-    // Use the new script that processes all functions.
-    let post_script_path = "scripts/ghidra_get_all_function_args.py";
+    // Use the new script that processes all functions, anchored under ZORYA_DIR.
+    let post_script_path_buf =
+        crate::state::resolve_zorya_script("ghidra_get_all_function_args.py")?;
+    let post_script_path = post_script_path_buf
+        .to_str()
+        .ok_or("Invalid UTF-8 in ghidra_get_all_function_args.py path")?;
 
     // Ensure the Ghidra project directory exists; create it if it doesn't.
     if !Path::new(project_path).exists() {

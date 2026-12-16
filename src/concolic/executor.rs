@@ -1687,23 +1687,22 @@ impl<'ctx> ConcolicExecutor<'ctx> {
         crate::state::memory_x86_64::MemoryError,
     > {
         if let Some(ref mut overlay) = self.overlay_state {
-            // Find the region containing this address
-            if let Some((region_start, _)) = self.state.memory.find_region_bounds(address, size) {
-                if let Some(region_ptr) = self.state.memory.get_region_ptr(region_start) {
-                    // SAFETY: Region exists and won't be modified during overlay operation
-                    let region = unsafe { &*region_ptr };
+            // Check overlay-local mappings (e.g. from emulated mmap in overlay mode) first.
+            if let Some(res) = overlay.read_overlay_region(address, size) {
+                return Ok(res);
+            }
 
-                    // read_memory now returns per-byte symbolic data directly — no conversion
-                    // or replication needed.  Previously the single word-level BV returned here
-                    // was replicated with `vec![Some(sym); size]`, which caused all byte
-                    // positions to carry the byte-0 symbolic and produced the
-                    // #x0808080808080808 fill-pattern on reads of base-inherited addresses.
-                    if let Some((concrete, symbolic_per_byte)) =
-                        overlay.read_memory(address, size, region)
-                    {
-                        return Ok((concrete, symbolic_per_byte));
-                    }
-                }
+            // Hold the regions read lock for the duration of the overlay read
+            // so no raw pointer into `memory.regions` is ever retained.
+            if let Some((concrete, symbolic_per_byte)) = self
+                .state
+                .memory
+                .with_region(address, size, |region| {
+                    overlay.read_memory(address, size, region)
+                })
+                .flatten()
+            {
+                return Ok((concrete, symbolic_per_byte));
             }
         }
 
@@ -1721,30 +1720,25 @@ impl<'ctx> ConcolicExecutor<'ctx> {
         symbolic_data: Option<std::rc::Rc<BV<'ctx>>>,
     ) -> Result<(), String> {
         if let Some(ref mut overlay) = self.overlay_state {
-            // Find the region containing this address
-            let (region_start, _) = self
-                .state
+            // Check overlay-local mappings first.
+            if let Some(res) =
+                overlay.write_overlay_region(address, concrete_data, symbolic_data.clone())
+            {
+                return res;
+            }
+
+            // Hold the regions read lock for the duration of the overlay write.
+            self.state
                 .memory
-                .find_region_bounds(address, concrete_data.len())
-                .ok_or(format!(
-                    "No memory region found for address 0x{:x}",
-                    address
-                ))?;
-
-            let region_ptr = self
-                .state
-                .memory
-                .get_region_ptr(region_start)
-                .ok_or(format!(
-                    "Failed to get region pointer for address 0x{:x}",
-                    region_start
-                ))?;
-
-            // SAFETY: Region exists and won't be modified during overlay operation
-            let region = unsafe { &*region_ptr };
-
-            // Write to overlay
-            overlay.write_memory(address, concrete_data, symbolic_data, region)
+                .with_region(address, concrete_data.len(), |region| {
+                    overlay.write_memory(address, concrete_data, symbolic_data, region)
+                })
+                .unwrap_or_else(|| {
+                    Err(format!(
+                        "No memory region found for address 0x{:x}",
+                        address
+                    ))
+                })
         } else {
             // Write to base state
             let symbolic_vec: Vec<Option<std::rc::Rc<BV<'ctx>>>> = if let Some(sym) = symbolic_data

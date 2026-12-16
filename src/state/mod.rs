@@ -94,3 +94,38 @@ pub fn write_cache_hash(hash_file: &str, binary_hash: Option<&str>) {
         let _ = std::fs::write(hash_file, format!("{}\n", hash));
     }
 }
+
+/// Resolve the trusted Zorya root directory from `ZORYA_DIR`, failing closed if
+/// it is unset, empty, or does not exist as a directory.
+pub fn resolve_zorya_dir() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let raw = std::env::var("ZORYA_DIR").map_err(|_| {
+        "ZORYA_DIR environment variable is not set; refusing to resolve helper scripts relative to the current directory"
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ZORYA_DIR environment variable is empty".into());
+    }
+    let dir = std::fs::canonicalize(trimmed)
+        .map_err(|e| format!("ZORYA_DIR '{}' cannot be resolved: {}", trimmed, e))?;
+    if !dir.is_dir() {
+        return Err(format!("ZORYA_DIR '{}' is not a directory", dir.display()).into());
+    }
+    Ok(dir)
+}
+
+/// Resolve a helper script inside `<ZORYA_DIR>/scripts/<script_name>`, failing
+/// closed if `ZORYA_DIR` is unknown or the script does not exist there.
+pub fn resolve_zorya_script(
+    script_name: &str,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let zorya_dir = resolve_zorya_dir()?;
+    let script_path = zorya_dir.join("scripts").join(script_name);
+    if !script_path.is_file() {
+        return Err(format!(
+            "Trusted helper script not found at {}",
+            script_path.display()
+        )
+        .into());
+    }
+    Ok(script_path)
+}

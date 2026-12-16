@@ -125,10 +125,11 @@ ghidra-config:
 
 install:
 	@echo "Installing zorya command..."
-	@sed 's|^_ZORYA_EMBED="__ZORYA_DIR__"|_ZORYA_EMBED="$(CURDIR)"|' scripts/zorya > /tmp/zorya
-	@sudo mv /tmp/zorya /usr/local/bin/zorya
-	@sudo chmod +x /usr/local/bin/zorya
-	@echo "Installation complete. You can now use the "zorya" command."
+	@tmp=$$(mktemp) && \
+		trap 'rm -f "$$tmp"' EXIT && \
+		sed 's|^_ZORYA_EMBED="__ZORYA_DIR__"|_ZORYA_EMBED="$(CURDIR)"|' scripts/zorya > "$$tmp" && \
+		$(SUDO) install -o root -g root -m 0755 "$$tmp" /usr/local/bin/zorya
+	@echo 'Installation complete. You can now use the "zorya" command.'
 
 clean:
 	@echo "Cleaning build artifacts..."

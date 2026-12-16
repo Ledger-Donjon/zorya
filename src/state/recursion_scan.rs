@@ -45,9 +45,15 @@ pub fn precompute_unbounded_recursion(
     binary_path: &str,
     entries: &[String],
 ) -> Result<Vec<RecursionCycle>, Box<dyn Error>> {
+    let zorya_dir = crate::state::resolve_zorya_dir()?;
+    let script_path = crate::state::resolve_zorya_script("precompute_unbounded_recursion.py")?;
+    let abs_binary = fs::canonicalize(binary_path)
+        .map_err(|e| format!("Cannot resolve binary path '{}': {}", binary_path, e))?;
+
     let mut cmd = Command::new("python3");
-    cmd.arg("scripts/precompute_unbounded_recursion.py")
-        .arg(binary_path);
+    cmd.arg(&script_path)
+        .arg(&abs_binary)
+        .current_dir(&zorya_dir);
     for e in entries {
         cmd.arg(e);
     }
@@ -69,7 +75,12 @@ pub fn precompute_unbounded_recursion(
         return Err("precompute_unbounded_recursion.py failed".into());
     }
 
-    parse_cycles("results/recursion_cycles.txt")
+    let cycles_path = zorya_dir.join("results").join("recursion_cycles.txt");
+    parse_cycles(
+        cycles_path
+            .to_str()
+            .ok_or("Invalid UTF-8 in recursion_cycles.txt path")?,
+    )
 }
 
 /// Parse the `results/recursion_cycles.txt` artifact produced by the pass.
@@ -196,4 +207,36 @@ pub fn report_unbounded_recursion(cycles: &[RecursionCycle]) -> usize {
 pub fn scan_and_report(binary_path: &str, entries: &[String]) -> Result<usize, Box<dyn Error>> {
     let cycles = precompute_unbounded_recursion(binary_path, entries)?;
     Ok(report_unbounded_recursion(&cycles))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn resolve_zorya_script_anchors_to_zorya_dir() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let prev = std::env::var("ZORYA_DIR").ok();
+        std::env::set_var("ZORYA_DIR", &manifest_dir);
+
+        let resolved =
+            crate::state::resolve_zorya_script("precompute_unbounded_recursion.py").unwrap();
+        assert!(resolved.is_absolute());
+        assert_eq!(
+            resolved,
+            manifest_dir
+                .canonicalize()
+                .unwrap()
+                .join("scripts")
+                .join("precompute_unbounded_recursion.py")
+        );
+
+        // Missing helper under ZORYA_DIR must fail closed.
+        assert!(crate::state::resolve_zorya_script("nonexistent_helper_script.py").is_err());
+
+        match prev {
+            Some(v) => std::env::set_var("ZORYA_DIR", v),
+            None => std::env::remove_var("ZORYA_DIR"),
+        }
+    }
 }
